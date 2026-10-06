@@ -406,4 +406,90 @@ mod tests {
             );
         }
     }
+
+    /// The C++ adapter reports `cpp` but the lessons dictionary canonicalizes to
+    /// `c++`. Enrichment seeds the raw file language and the surfacing filter
+    /// canonicalizes the workspace side; both must meet at `lang:c++`, or a
+    /// lesson anchored to C++ code surfaces in no C++ workspace (sutra/535).
+    #[test]
+    fn cpp_file_lesson_round_trips_through_cxx_canonical_tag() {
+        use super::enrich;
+        use crate::db::Db;
+        use crate::lessons::{
+            AnchorKind, LessonsDb, LessonsSearchParams, MatchContext, StoreLessonParams,
+        };
+        use crate::parser::adapter::language_for_path;
+
+        let path = "db/db_impl.cc";
+        let language = language_for_path(path).expect("invariant: .cc is a registered extension");
+        assert_eq!(language, "cpp");
+
+        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let db = Db::open_unchecked("test", dir.path()).expect("invariant: workspace db opens");
+        db.upsert_file(path, language, "h1", 10, true)
+            .expect("invariant: file row inserts");
+
+        let enrichment = enrich(&db, &[(AnchorKind::File, path)]);
+        let categories: Vec<&str> = enrichment.categories.iter().map(String::as_str).collect();
+        assert!(
+            categories.contains(&"cpp"),
+            "enrich seeds file language: {categories:?}"
+        );
+
+        let lessons =
+            LessonsDb::open(&dir.path().join("lessons")).expect("invariant: lessons db opens");
+        lessons
+            .store(&StoreLessonParams {
+                text: "Destructor order matters for DBImpl",
+                anchors: &[(AnchorKind::File, path)],
+                categories: &categories,
+                source_task_ids: &[],
+                project_origin: None,
+            })
+            .expect("invariant: lesson stores");
+
+        for category in ["c++", "cpp", "cxx"] {
+            let params = LessonsSearchParams {
+                id: None,
+                query: None,
+                category: Some(category),
+                symbol: None,
+                file: None,
+                verified: None,
+                project: None,
+                include_archived: false,
+                limit: 50,
+            };
+            let found = lessons.search(&params).expect("invariant: search runs");
+            assert_eq!(
+                found.len(),
+                1,
+                "category={category} reaches the lang:c++ tag"
+            );
+        }
+
+        let surfaced_in = |ws: &[String]| {
+            lessons
+                .query_for_context(&MatchContext {
+                    symbol_name: "",
+                    file_path: Some(path),
+                    imports: &[],
+                    project: None,
+                    workspace_languages: ws,
+                })
+                .expect("invariant: context query runs")
+                .lessons
+                .len()
+        };
+        assert_eq!(
+            surfaced_in(&["cpp".to_string()]),
+            1,
+            "surfaces in a cpp workspace"
+        );
+        assert_eq!(
+            surfaced_in(&["c".to_string()]),
+            0,
+            "filtered from a c workspace"
+        );
+    }
 }

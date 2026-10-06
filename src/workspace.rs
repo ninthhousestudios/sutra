@@ -34,13 +34,30 @@ pub fn load_workspaces(path: &Path) -> Result<WorkspacesConfig> {
         });
     }
     let raw = fs::read_to_string(path)?;
-    let config: WorkspacesConfig = toml::from_str(&raw).map_err(|e| {
+    let mut config: WorkspacesConfig = toml::from_str(&raw).map_err(|e| {
         SutraError::Parse(format!(
             "failed to parse workspaces config at {}: {e}",
             path.display()
         ))
     })?;
+    for entry in &mut config.workspace {
+        entry.languages = canonical_languages(&entry.languages);
+    }
     Ok(config)
+}
+
+/// Declared workspace languages with aliases (`c++`, `cxx`) mapped onto the
+/// registered adapter id, deduplicated in declaration order. Without this an
+/// alias matches no adapter and the workspace silently indexes nothing for it.
+pub fn canonical_languages(langs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(langs.len());
+    for lang in langs {
+        let id = crate::parser::adapter::canonical_language_id(lang);
+        if !out.iter().any(|l| l.eq_ignore_ascii_case(&id)) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Reject DB directories that would place a workspace's index inside that
@@ -238,6 +255,32 @@ mod tests {
             languages: vec!["python".into()],
             frozen: false,
         }
+    }
+
+    // sutra/535: `c++`/`cxx` are accepted spellings of the `cpp` adapter id
+    // (sutra/525). Stored verbatim they match no adapter, so the walk filter
+    // would yield no C++ extensions and the workspace would index nothing.
+    #[test]
+    fn cpp_aliases_canonicalize_to_the_adapter_id() {
+        let declared: Vec<String> = ["C++", "cxx", "cpp", "c"].map(String::from).into();
+        let langs = canonical_languages(&declared);
+        assert_eq!(langs, vec!["cpp".to_string(), "c".to_string()]);
+
+        let registry = crate::parser::adapter::LanguageRegistry::for_languages(&langs);
+        let exts = registry.extensions_for_languages(&langs);
+        for ext in ["cc", "cpp", "hpp", "h"] {
+            assert!(exts.contains(&ext), "{ext} indexed for {langs:?}: {exts:?}");
+        }
+
+        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let path = dir.path().join("workspaces.toml");
+        std::fs::write(
+            &path,
+            "[[workspace]]\nid = \"leveldb\"\nroot = \"/nonexistent-sutra535/leveldb\"\nlanguages = [\"c++\"]\n",
+        )
+        .expect("invariant: config writes");
+        let loaded = load_workspaces(&path).expect("invariant: config loads");
+        assert_eq!(loaded.workspace[0].languages, vec!["cpp".to_string()]);
     }
 
     // sutra/355: a workspace whose id differs from its directory basename must

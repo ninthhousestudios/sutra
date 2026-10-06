@@ -753,6 +753,18 @@ name = "no-assign"
                 tests: &["tests/engine.c", "src/tests/engine.c", "src/engine_test.c"],
             },
             Case {
+                language: "cpp",
+                query: "(throw_statement) @cap",
+                source: "void f() { throw 1; }\n",
+                production: "db/db_impl.cc",
+                tests: &[
+                    "db/db_impl_test.cc",
+                    "db/version_set_unittest.cc",
+                    "tests/engine.cpp",
+                    "llvm/unittests/ADT/APIntTest.cpp",
+                ],
+            },
+            Case {
                 language: "typescript",
                 query: "(debugger_statement) @cap",
                 source: "function f() { debugger; }\n",

@@ -537,6 +537,21 @@ impl LanguageAdapter for TsAdapter {
 }
 
 /// Registry for path-only queries that arrive without a language in hand.
+/// Alternate spellings of a registered language id, accepted where a user
+/// declares workspace languages. `c++` needs quoting in CLI args and SQL, so
+/// the id is `cpp` (sutra/525); people still type the other two.
+const LANGUAGE_ID_ALIASES: &[(&str, &str)] = &[("c++", "cpp"), ("cxx", "cpp")];
+
+/// Map a declared workspace language onto its registered adapter id. Anything
+/// that is not an alias is returned unchanged, because adapter lookup is
+/// already case-insensitive.
+pub fn canonical_language_id(lang: &str) -> String {
+    LANGUAGE_ID_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(lang.trim()))
+        .map_or_else(|| lang.to_string(), |(_, id)| (*id).to_string())
+}
+
 static PATH_REGISTRY: std::sync::OnceLock<LanguageRegistry> = std::sync::OnceLock::new();
 
 /// Whether any registered language's conventions mark `path` as test scope.

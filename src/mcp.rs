@@ -384,7 +384,9 @@ impl SutraServer {
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
         let ws_id = dir_name.to_lowercase().replace(' ', "-");
-        let languages = languages.unwrap_or_else(|| vec!["rust".into(), "dart".into()]);
+        let languages = workspace::canonical_languages(
+            &languages.unwrap_or_else(|| vec!["rust".into(), "dart".into()]),
+        );
 
         let entry = workspace::WorkspaceEntry {
             id: ws_id.clone(),

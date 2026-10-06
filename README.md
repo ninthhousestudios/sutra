@@ -364,6 +364,7 @@ Configure in `.claude/settings.json`:
 - **JavaScript** — full support (functions, arrow functions, classes, methods, generators, ES imports, CommonJS require, dynamic imports, re-exports, JSX component refs, effect detection)
 - **TypeScript** — full support (all JS features plus interfaces, type aliases, enums, generics, access modifiers, decorators, ambient declarations, TSX)
 - **C** — full support (functions, structs, enums, typedefs, macros, global variables, `#include` resolution)
+- **C++** (`cpp`; `c++`/`cxx` accepted) — full support (classes, structs, methods incl. in-class declarations and out-of-line definitions, namespaces, templates, overloads, gtest/Catch2 test macros, qualified and receiver call resolution, `#include` resolution). `.h` and `.c` parse as C++ in workspaces that declare `cpp`
 
 JS and TS share an import system — cross-file import resolution handles relative imports with Node-style extension guessing (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) and index file resolution (`./dir` → `./dir/index.ts`). Bare specifiers (`react`, `@angular/core`) are left unresolved since `node_modules` is out-of-tree.
 

@@ -372,7 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let entry = WorkspaceEntry {
                     id: id.clone(),
                     root: PathBuf::from(root),
-                    languages,
+                    languages: workspace::canonical_languages(&languages),
                     frozen: false,
                 };
                 workspace::validate_db_dir_for_workspace(&config.db_dir, &entry)?;
