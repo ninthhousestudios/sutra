@@ -636,6 +636,11 @@ fn resolve_single(
     // does not record import prefixes, so Dart only *prefers* methods in the
     // global fallback.
     let receiver_call = matches!(r.context_kind, RefContextKind::Call) && r.receiver.is_some();
+    // A C++ receiver other than `this` has a type the parser does not track,
+    // so the member it names is found by name alone: never by the same-file
+    // scope lookup (Step 1), which would bind `mem->Get()` in `DBImpl::Get`
+    // to `DBImpl::Get` as if it were certain (sutra/547).
+    let unknown_receiver = lang == "cpp" && r.receiver.as_deref().is_some_and(|x| x != "this");
     let filter = if receiver_call && matches!(lang, "rust" | "cpp") {
         KindFilter::MethodOnly
     } else if lang == "rust" && matches!(r.context_kind, RefContextKind::Read) {
@@ -782,7 +787,9 @@ fn resolve_single(
     let local_matches: Vec<&ExtractedSymbol> = file_symbols
         .iter()
         .filter(|s| {
-            s.short_name == *name && accepts(s.kind.as_str(), &s.qualified_name, &s.short_name)
+            !unknown_receiver
+                && s.short_name == *name
+                && accepts(s.kind.as_str(), &s.qualified_name, &s.short_name)
         })
         .collect();
 
@@ -825,7 +832,13 @@ fn resolve_single(
     }
     // Nothing here looks at the receiver, so `v.len()` binds to the only user
     // `len` whatever `v` is. For a std method name that is a guess, not an edge.
-    let by_name = if receiver_call && is_std_method_name(lang, name) {
+    // Nor, through an unknown C++ receiver, is a pick between members of
+    // different classes; a declaration and its definition are one member.
+    let ambiguous = unknown_receiver
+        && global_matches
+            .iter()
+            .any(|s| s.qualified_name != global_matches[0].qualified_name);
+    let by_name = if (receiver_call && is_std_method_name(lang, name)) || ambiguous {
         ResolutionMethod::NameOnly
     } else {
         ResolutionMethod::GlobalFallback

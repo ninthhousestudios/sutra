@@ -617,6 +617,62 @@ fn usings_and_std_method_names() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// --- calls through a receiver of unknown type (sutra/547) ------------------
+
+const TABLES_HPP: &str = r#"#pragma once
+namespace kv {
+class MemTable { public: int Get(int k); int Mem(int k); };
+class Version { public: int Get(int k); };
+}
+"#;
+
+const DB_CPP: &str = r#"#include "tables.hpp"
+namespace kv {
+class DBImpl {
+public:
+    int Get(int k);
+    int Mem(int k);
+    int Probe(int k);
+private:
+    MemTable* mem_;
+    Version* current_;
+};
+int DBImpl::Get(int k) {
+    MemTable* mem = mem_;
+    Version* current = current_;
+    return mem->Get(k) + current->Get(k) + mem->Mem(k) + this->Probe(k);
+}
+int DBImpl::Mem(int k) { return 0; }
+int DBImpl::Probe(int k) { return 0; }
+}
+"#;
+
+const DB: &str = "src/db.cpp";
+
+const UNKNOWN_RECEIVERS: &[Probe] = &[
+    // Inside `DBImpl::Get`, `mem->Get` is not `DBImpl::Get`: the receiver's
+    // type is unknown and three classes have a `Get`, so it binds nothing.
+    (DB, DB_CPP, "return mem->Get(k)", "Get", None),
+    (DB, DB_CPP, "current->Get(k)", "Get", None),
+    // Two classes have `Mem`; the same-file one is not preferred.
+    (DB, DB_CPP, "mem->Mem(k)", "Mem", None),
+    // `this->m()` still binds the enclosing class's member.
+    (
+        DB,
+        DB_CPP,
+        "this->Probe(k)",
+        "Probe",
+        Some(("kv::DBImpl::Probe", DB)),
+    ),
+];
+
+#[test]
+fn unknown_receiver_calls_skip_same_file_scope() {
+    let fx = Fixture::parse_files(&[("src/tables.hpp", TABLES_HPP), (DB, DB_CPP)]);
+    let wrong = mismatches(&fx, UNKNOWN_RECEIVERS);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Bound-ref rate and resolution-method mix on a real C++ tree:
 /// `SUTRA_CPP_CORPUS=/path/to/leveldb cargo test --test cpp-resolution-test
 /// -- --ignored --nocapture`.
@@ -696,5 +752,26 @@ fn corpus_resolution_rate() {
             "  {kind:<24} {:<10} {n}",
             if bound { "bound" } else { "unbound" }
         );
+    }
+    // How calls through a receiver other than `this` bind: its type is
+    // unknown, so a scope_chain binding here is a same-file name guess
+    // (sutra/547).
+    let conn = db.conn_for_test();
+    let mut stmt = conn
+        .prepare(
+            "SELECT COALESCE(resolution_method, 'unresolved'), COUNT(*) FROM refs \
+             WHERE context_kind = 'call' AND receiver IS NOT NULL AND receiver != 'this' \
+             GROUP BY 1 ORDER BY 1",
+        )
+        .unwrap();
+    let methods = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    eprintln!("  receiver calls by resolution method:");
+    for m in methods {
+        let (method, n) = m.unwrap();
+        eprintln!("    {method:<24} {n}");
     }
 }
