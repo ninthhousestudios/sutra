@@ -304,6 +304,9 @@ pub struct SymbolEntry {
     pub kind: String,
     pub parent_symbol_id: Option<i64>,
     pub file_id: i64,
+    /// A bodiless C++ declaration (`language_attrs.declaration_only`). The
+    /// resolver prefers the definition of the same name as a target (sutra/525).
+    pub declaration_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1663,7 +1666,8 @@ impl Db {
     pub fn all_symbols_summary(&self) -> Result<Vec<SymbolEntry>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.qualified_name, s.short_name, s.kind, s.parent_symbol_id, s.file_id
+            "SELECT s.id, s.qualified_name, s.short_name, s.kind, s.parent_symbol_id, s.file_id,
+                    COALESCE(json_extract(s.language_attrs, '$.declaration_only'), 0)
              FROM symbols s JOIN files f ON f.id = s.file_id
              ORDER BY f.path, s.id",
         )?;
@@ -1676,6 +1680,7 @@ impl Db {
                     kind: row.get(3)?,
                     parent_symbol_id: row.get(4)?,
                     file_id: row.get(5)?,
+                    declaration_only: row.get(6)?,
                 })
             })?
             .collect();

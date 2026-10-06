@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::db::SymbolEntry;
+use crate::parser::cpp::scope_of;
 use crate::parser::dart::TYPE_TRACKING_PREFIX;
 use crate::parser::rust::{LOCAL_BINDING_SENTINEL, strip_generic_args};
 use crate::parser::{ExtractedImport, ExtractedRef, ExtractedSymbol, RefContextKind, SymbolKind};
@@ -426,8 +427,8 @@ fn kind_compatible(context: &RefContextKind, symbol_kind: &str) -> bool {
 enum KindFilter<'a> {
     Any,
     Context(&'a RefContextKind),
-    /// Rust `recv.name()`: method-call syntax can only dispatch to a method,
-    /// never to a same-named free function (sutra/433).
+    /// Rust or C++ `recv.name()`: method-call syntax can only dispatch to a
+    /// method, never to a same-named free function (sutra/433).
     MethodOnly,
     /// Rust value read: a const or static, a fn or method passed as a value,
     /// or a unit struct. Never a field, module or type-only item.
@@ -474,12 +475,13 @@ fn resolve_single(
             | RefContextKind::Construction
             | RefContextKind::FieldAccess
     );
-    // A call through a receiver (`x.name()`) is a method call. Rust has no
-    // other meaning for that syntax, so candidates narrow to methods. Dart's
-    // `prefix.fn()` also carries a receiver and the parser does not record
-    // import prefixes, so Dart only *prefers* methods in the global fallback.
+    // A call through a receiver (`x.name()`, `p->name()`) is a method call.
+    // Rust and C++ have no other meaning for that syntax, so candidates narrow
+    // to methods. Dart's `prefix.fn()` also carries a receiver and the parser
+    // does not record import prefixes, so Dart only *prefers* methods in the
+    // global fallback.
     let receiver_call = matches!(r.context_kind, RefContextKind::Call) && r.receiver.is_some();
-    let filter = if receiver_call && lang == "rust" {
+    let filter = if receiver_call && matches!(lang, "rust" | "cpp") {
         KindFilter::MethodOnly
     } else if lang == "rust" && matches!(r.context_kind, RefContextKind::Read) {
         KindFilter::RustRead
@@ -488,6 +490,14 @@ fn resolve_single(
     } else {
         KindFilter::Any
     };
+    // A C++ class-name call `Foo(args)` constructs a `Foo`, like `new Foo(..)`,
+    // so it binds the class (Step 3b), never the constructor `Foo::Foo`.
+    let skip_ctors = lang == "cpp" && matches!(r.context_kind, RefContextKind::Call);
+    let accepts = |kind: &str, qualified: &str, short: &str| {
+        filter.accepts(kind)
+            && !(skip_ctors && kind == "method" && is_constructor(qualified, short))
+    };
+    let accepts_entry = |s: &SymbolEntry| accepts(&s.kind, &s.qualified_name, &s.short_name);
 
     // A Rust path names where the item lives, so it binds only there. A
     // `Self::` path is left to the impl's scope chain below.
@@ -505,6 +515,44 @@ fn resolve_single(
             Some(id) => resolved(r, id, ResolutionMethod::QualifiedPath),
             None => unresolved(r),
         };
+    }
+
+    if lang == "cpp" {
+        let scopes = cpp_scopes(file_symbols, r.line);
+        // A C++ path binds only where it leads, like a Rust one. A call that
+        // reaches no callable may be `ns::Foo(args)`, which constructs.
+        if let Some(qualifier) = r.qualifier.as_deref() {
+            let is_call = matches!(r.context_kind, RefContextKind::Call);
+            let constructs = |s: &SymbolEntry| {
+                KindFilter::Context(&RefContextKind::Construction).accepts(&s.kind)
+            };
+            let target =
+                find_cpp_qualified(index, &scopes, qualifier, name, &accepts_entry, file_id)
+                    .or_else(|| {
+                        is_call.then_some(())?;
+                        find_cpp_qualified(index, &scopes, qualifier, name, &constructs, file_id)
+                    });
+            return match target {
+                Some(s) => resolved(r, s.id, ResolutionMethod::QualifiedPath),
+                None => unresolved(r),
+            };
+        }
+        // An unqualified name is looked up in the enclosing scopes outward;
+        // `this->m` only in the enclosing class. Any other receiver's type is
+        // unknown, and a name no scope declares may come from a base class or
+        // a `using` directive: both are left to the steps below.
+        let searched = match r.receiver.as_deref() {
+            _ if r.resolved_local_target.is_some() => &[][..],
+            None => &scopes[..],
+            Some("this") => &scopes[..1],
+            Some(_) => &[][..],
+        };
+        if let Some(s) = searched
+            .iter()
+            .find_map(|scope| find_cpp_in_scope(index, scope, name, &accepts_entry, file_id))
+        {
+            return resolved(r, s.id, ResolutionMethod::ScopeChain);
+        }
     }
 
     // --- Step 0: scope-chain / type-tracking hints from parse-time resolution ---
@@ -550,14 +598,18 @@ fn resolve_single(
     // --- Step 1: local scope (file_symbols by short_name) ---
     let local_matches: Vec<&ExtractedSymbol> = file_symbols
         .iter()
-        .filter(|s| s.short_name == *name && filter.accepts(s.kind.as_str()))
+        .filter(|s| {
+            s.short_name == *name && accepts(s.kind.as_str(), &s.qualified_name, &s.short_name)
+        })
         .collect();
 
     if let Some(best) = pick_nearest_local(&local_matches, r.line, file_symbols) {
+        // A C++ declaration and its out-of-line definition share a name.
         if let Some(s) = index
             .qualified(&best.qualified_name)
             .iter()
-            .find(|s| s.file_id == file_id)
+            .filter(|s| s.file_id == file_id)
+            .min_by_key(|s| s.declaration_only)
         {
             return resolved(r, s.id, ResolutionMethod::ScopeChain);
         }
@@ -580,8 +632,8 @@ fn resolve_single(
     let mut global_matches: Vec<&SymbolEntry> = index
         .short(name)
         .iter()
-        .filter(|s| filter.accepts(&s.kind))
         .copied()
+        .filter(|s| accepts_entry(s))
         .collect();
     // Receiver calls prefer methods: otherwise the shortest-qualified-name
     // tie-break below favours unqualified free functions over `Type::name`.
@@ -614,11 +666,14 @@ fn resolve_single(
         } else {
             global_matches.clone()
         };
-        let best = pool.iter().min_by_key(|s| s.qualified_name.len()).unwrap();
+        let best = pool
+            .iter()
+            .min_by_key(|s| (s.qualified_name.len(), s.declaration_only))
+            .unwrap();
         return resolved(r, best.id, by_name);
     }
 
-    // --- Step 3b: Python class-as-constructor (language-scoped) ---
+    // --- Step 3b: Python and C++ class-as-constructor (language-scoped) ---
     // `ClassName(...)` is emitted as a Call ref but constructs an instance.
     // `kind_compatible(Call, "class")` is false, so steps 1-3 (which match only
     // function|method|macro) never bind a class. Reaching here means no
@@ -627,10 +682,10 @@ fn resolve_single(
     // which binds to `class` via `kind_compatible`, but keep the ref's Call
     // context: `sutra_impact` counts direct callers by `context_kind == "call"`
     // (impact.rs), so re-tagging Construction would *exclude* the site from the
-    // caller count — the opposite of the goal. Python-only: Rust/Dart/TS
+    // caller count — the opposite of the goal. Python and C++ only: Rust/Dart/TS
     // resolution is unchanged, and a dynamic `factory()` base stays unresolved
     // (no class symbol of that name exists to bind).
-    if lang == "python" && matches!(r.context_kind, RefContextKind::Call) {
+    if matches!(lang, "python" | "cpp") && matches!(r.context_kind, RefContextKind::Call) {
         let as_construction = ExtractedRef {
             context_kind: RefContextKind::Construction,
             ..r.clone()
@@ -666,6 +721,117 @@ fn resolve_single(
     }
 
     unresolved(r)
+}
+
+/// The C++ scopes a name written on `line` is looked up in, innermost first:
+/// the class or namespace enclosing it — for a member body, in-class or out
+/// of line (`void ns::Foo::bar() {}`), the member's class — then each
+/// enclosing namespace, then the global namespace `""`.
+fn cpp_scopes(file_symbols: &[ExtractedSymbol], line: usize) -> Vec<&str> {
+    let inner = file_symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Module
+            ) && (s.start_line..=s.end_line).contains(&line)
+        })
+        .min_by_key(|s| s.end_line - s.start_line);
+    let mut scope = match inner {
+        Some(s) if matches!(s.kind, SymbolKind::Struct | SymbolKind::Module) => {
+            s.qualified_name.as_str()
+        }
+        Some(s) => scope_of(&s.qualified_name, &s.short_name).unwrap_or_default(),
+        None => "",
+    };
+    let mut scopes = vec![scope];
+    while let Some((outer, _)) = scope.rsplit_once("::") {
+        scopes.push(outer);
+        scope = outer;
+    }
+    if !scope.is_empty() {
+        scopes.push("");
+    }
+    scopes
+}
+
+/// The symbol `path` names in C++ `scope`. A declaration and its
+/// out-of-line definition share a qualified name; the definition wins
+/// (sutra/525), then one in the referring file.
+fn find_cpp_in_scope<'i>(
+    index: &SymbolIndex<'i>,
+    scope: &str,
+    path: &str,
+    accepts: &impl Fn(&SymbolEntry) -> bool,
+    file_id: i64,
+) -> Option<&'i SymbolEntry> {
+    let qualified = if scope.is_empty() {
+        path.to_string()
+    } else {
+        format!("{scope}::{path}")
+    };
+    prefer_definition(
+        index
+            .qualified(&qualified)
+            .iter()
+            .copied()
+            .filter(|s| accepts(s)),
+        file_id,
+    )
+}
+
+/// The C++ path `qualifier::name`. A leading `::` anchors it at the global
+/// namespace. Otherwise it is tried in each enclosing scope, innermost first,
+/// then wherever a symbol's qualified name ends with it: the parser does not
+/// record `using` directives, and a base class is often named from another
+/// namespace. A path that matches nothing in the workspace (`std::max`)
+/// binds nothing.
+fn find_cpp_qualified<'i>(
+    index: &SymbolIndex<'i>,
+    scopes: &[&str],
+    qualifier: &str,
+    name: &str,
+    accepts: &impl Fn(&SymbolEntry) -> bool,
+    file_id: i64,
+) -> Option<&'i SymbolEntry> {
+    if let Some(rest) = qualifier.strip_prefix("::") {
+        let path = if rest.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rest}::{name}")
+        };
+        return find_cpp_in_scope(index, "", &path, accepts, file_id);
+    }
+    let path = format!("{qualifier}::{name}");
+    scopes
+        .iter()
+        .find_map(|scope| find_cpp_in_scope(index, scope, &path, accepts, file_id))
+        .or_else(|| {
+            let suffix = format!("::{path}");
+            prefer_definition(
+                index
+                    .short(name)
+                    .iter()
+                    .copied()
+                    .filter(|s| accepts(s) && s.qualified_name.ends_with(&suffix)),
+                file_id,
+            )
+        })
+}
+
+/// A definition over a bodiless declaration, then one in `file_id`, then the
+/// first candidate.
+fn prefer_definition<'i>(
+    candidates: impl Iterator<Item = &'i SymbolEntry>,
+    file_id: i64,
+) -> Option<&'i SymbolEntry> {
+    candidates.min_by_key(|s| (s.declaration_only, s.file_id != file_id))
+}
+
+/// A C++ constructor: a member named after its class (`ns::Foo::Foo`).
+fn is_constructor(qualified_name: &str, short_name: &str) -> bool {
+    scope_of(qualified_name, short_name)
+        .is_some_and(|scope| scope.rsplit("::").next() == Some(short_name))
 }
 
 fn unresolved(r: &ExtractedRef) -> ResolvedRef {

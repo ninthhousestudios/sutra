@@ -1,0 +1,444 @@
+//! C++ reference resolution (sutra/534): qualified refs bind by namespace and
+//! class path, unqualified names search enclosing scopes outward, receiver
+//! calls bind only methods, `this->m` binds the enclosing class's member,
+//! out-of-line member bodies see their class's members, `Foo(args)` binds the
+//! class, and a declaration/definition pair resolves to the definition.
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use sutra::config::Config;
+use sutra::db::Db;
+use sutra::parser::adapter::LanguageRegistry;
+use sutra::pipeline;
+use sutra::workspace::WorkspaceEntry;
+
+const SHAPE_HPP: &str = r#"#pragma once
+namespace geo {
+class Shape {
+public:
+    Shape(int n);
+    static Shape make(int n);
+    int area() const;
+    int scale(int k);
+private:
+    int helper() const;
+    int sides_;
+};
+}
+"#;
+
+const SHAPE_CPP: &str = r#"#include "shape.hpp"
+namespace geo {
+namespace detail {
+int clamp(int v) { return v < 0 ? 0 : v; }
+int twice(int v) { return clamp(v) * 2; }
+}
+int clamp(int v) { return detail::clamp(v); }
+Shape::Shape(int n) : sides_(n) {}
+Shape Shape::make(int n) { return Shape(n); }
+int Shape::helper() const { return sides_; }
+int Shape::area() const { return helper() * clamp(sides_); }
+int Shape::scale(int k) { return this->area() * k; }
+}
+"#;
+
+const MAIN_CPP: &str = r#"#include <algorithm>
+#include "geo/shape.hpp"
+int top() { return 0; }
+int area() { return 1; }
+namespace app {
+int max(int a, int b) { return a; }
+int run() {
+    geo::Shape s = geo::Shape::make(3);
+    int a = s.area();
+    auto* p = new geo::Shape(4);
+    int b = p->scale(2);
+    geo::Shape w = geo::Shape(5);
+    int c = std::max(a, b);
+    return a + b + c + geo::clamp(a) + ::top();
+}
+}
+int main() { return app::run(); }
+"#;
+
+fn config(db_dir: &Path) -> Config {
+    Config {
+        db_dir: db_dir.to_path_buf(),
+        workspaces_path: db_dir.join("workspaces.toml"),
+        listen_addr: "127.0.0.1:0".to_string(),
+        parse_parallelism: 1,
+        log_level: "warn".to_string(),
+        constraints_idle_timeout_sec: 1800,
+        parse_timeout_ms: 5000,
+    }
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    _db_dir: tempfile::TempDir,
+    db: Db,
+}
+
+impl Fixture {
+    fn parse() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for (path, body) in [
+            ("src/geo/shape.hpp", SHAPE_HPP),
+            ("src/geo/shape.cpp", SHAPE_CPP),
+            ("src/main.cpp", MAIN_CPP),
+        ] {
+            let full = root.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = Db::open_unchecked("cpp-resolution", db_dir.path()).unwrap();
+        let ws = WorkspaceEntry {
+            id: "cpp-resolution".to_string(),
+            root: root.path().to_path_buf(),
+            languages: vec!["cpp".to_string()],
+            frozen: false,
+        };
+        let registry = LanguageRegistry::for_languages(&ws.languages);
+        pipeline::parse_workspace(
+            &ws,
+            &db,
+            &config(db_dir.path()),
+            &AtomicBool::new(false),
+            &registry,
+        )
+        .unwrap();
+        Self {
+            _root: root,
+            _db_dir: db_dir,
+            db,
+        }
+    }
+
+    /// What the ref to `name` on the first line of `path` containing `line`
+    /// binds: the target's qualified name and the path of its file.
+    fn target(&self, path: &str, src: &str, line: &str, name: &str) -> Option<(String, String)> {
+        let (row, text) = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(line))
+            .unwrap_or_else(|| panic!("no line containing {line:?}"));
+        let col = text[text.find(line).unwrap()..].find(name).unwrap() + text.find(line).unwrap();
+        let file = self.db.file_by_path(path).unwrap().unwrap();
+        let r = self
+            .db
+            .find_refs_in_file(file.id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.line == row as i64 + 1 && r.col == col as i64)
+            .unwrap_or_else(|| panic!("no ref to {name} at {path}:{}:{col}", row + 1));
+        let target = self.db.symbol_by_id(r.target_symbol_id?).unwrap().unwrap();
+        let target_path = self
+            .db
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == target.file_id)
+            .unwrap()
+            .path
+            .to_string();
+        Some((target.qualified_name.to_string(), target_path))
+    }
+
+    /// (resolved, resolvable) over every C++ ref that is not a local binding.
+    fn resolution_rate(&self) -> (usize, usize) {
+        let mut resolved = 0;
+        let mut total = 0;
+        for f in self.db.all_files().unwrap() {
+            for r in self.db.find_refs_in_file(f.id).unwrap() {
+                if r.context_kind == "import" || r.resolved_local_target.is_some() {
+                    continue;
+                }
+                total += 1;
+                resolved += usize::from(r.target_symbol_id.is_some());
+            }
+        }
+        (resolved, total)
+    }
+}
+
+const SHAPE: &str = "src/geo/shape.cpp";
+const MAIN: &str = "src/main.cpp";
+const HEADER: &str = "src/geo/shape.hpp";
+
+/// One ref and what it must bind: `(file, source, a substring of its line,
+/// the name, the target's qualified name and file, or None for unresolved)`.
+type Probe = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const QUALIFIED: &[Probe] = &[
+    // `ns::f` relative to the enclosing namespace: `detail::clamp` inside geo.
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "return detail::clamp",
+        "clamp",
+        Some(("geo::detail::clamp", SHAPE)),
+    ),
+    // `Foo::make` through a namespace path.
+    (
+        MAIN,
+        MAIN_CPP,
+        "geo::Shape::make(3)",
+        "make",
+        Some(("geo::Shape::make", SHAPE)),
+    ),
+    (
+        MAIN,
+        MAIN_CPP,
+        "geo::clamp(a)",
+        "clamp",
+        Some(("geo::clamp", SHAPE)),
+    ),
+    // `::f` is the global namespace.
+    (MAIN, MAIN_CPP, "::top()", "top", Some(("top", MAIN))),
+    // A path that leaves the workspace binds nothing, not a same-named
+    // workspace function.
+    (MAIN, MAIN_CPP, "std::max(a, b)", "max", None),
+];
+
+const ENCLOSING_SCOPES: &[Probe] = &[
+    // Inside geo::detail, `clamp` is geo::detail::clamp, not geo::clamp.
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "return clamp(v) * 2",
+        "clamp",
+        Some(("geo::detail::clamp", SHAPE)),
+    ),
+    (
+        MAIN,
+        MAIN_CPP,
+        "return app::run()",
+        "run",
+        Some(("app::run", MAIN)),
+    ),
+];
+
+const OUT_OF_LINE_BODIES: &[Probe] = &[
+    // `helper` is declared in the header and defined out of line: the call
+    // binds the definition (sutra/525).
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "return helper() * clamp",
+        "helper",
+        Some(("geo::Shape::helper", SHAPE)),
+    ),
+    // Not a member: the search continues outward to the namespace.
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "helper() * clamp(sides_)",
+        "clamp",
+        Some(("geo::clamp", SHAPE)),
+    ),
+];
+
+const RECEIVER_CALLS: &[Probe] = &[
+    // `this->m()` is the enclosing class's member.
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "this->area()",
+        "area",
+        Some(("geo::Shape::area", SHAPE)),
+    ),
+    // `x.m()` never binds the free function `area`.
+    (
+        MAIN,
+        MAIN_CPP,
+        "s.area()",
+        "area",
+        Some(("geo::Shape::area", SHAPE)),
+    ),
+    (
+        MAIN,
+        MAIN_CPP,
+        "p->scale(2)",
+        "scale",
+        Some(("geo::Shape::scale", SHAPE)),
+    ),
+];
+
+/// `Foo(args)` binds the class, like `new Foo(args)`, not its constructor.
+const CONSTRUCTION: &[Probe] = &[
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "return Shape(n)",
+        "Shape",
+        Some(("geo::Shape", HEADER)),
+    ),
+    (
+        MAIN,
+        MAIN_CPP,
+        "= geo::Shape(5)",
+        "Shape",
+        Some(("geo::Shape", HEADER)),
+    ),
+    (
+        MAIN,
+        MAIN_CPP,
+        "new geo::Shape(4)",
+        "Shape",
+        Some(("geo::Shape", HEADER)),
+    ),
+];
+
+/// Every probe that binds wrongly, as `(line, expected, actual)`.
+fn mismatches(fx: &Fixture, probes: &[Probe]) -> Vec<String> {
+    probes
+        .iter()
+        .filter_map(|&(path, src, line, name, want)| {
+            let want = want.map(|(q, p)| (q.to_string(), p.to_string()));
+            let got = fx.target(path, src, line, name);
+            (got != want).then(|| format!("{line:?}: want {want:?}, got {got:?}"))
+        })
+        .collect()
+}
+
+fn assert_probes(probes: &[Probe]) {
+    let wrong = mismatches(&Fixture::parse(), probes);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn qualified_refs_bind_by_namespace_and_class_path() {
+    assert_probes(QUALIFIED);
+}
+
+#[test]
+fn unqualified_names_search_enclosing_namespaces_outward() {
+    assert_probes(ENCLOSING_SCOPES);
+}
+
+#[test]
+fn out_of_line_member_bodies_prefer_their_class_members() {
+    assert_probes(OUT_OF_LINE_BODIES);
+}
+
+#[test]
+fn receiver_calls_bind_methods() {
+    assert_probes(RECEIVER_CALLS);
+}
+
+#[test]
+fn class_name_call_binds_the_class() {
+    assert_probes(CONSTRUCTION);
+}
+
+/// Reports the fixture's bound-ref rate and how many probes bind correctly;
+/// the before/after numbers in sutra/534 come from here.
+#[test]
+fn fixture_resolution_rate() {
+    let fx = Fixture::parse();
+    let (resolved, total) = fx.resolution_rate();
+    let probes: Vec<Probe> = [
+        QUALIFIED,
+        ENCLOSING_SCOPES,
+        OUT_OF_LINE_BODIES,
+        RECEIVER_CALLS,
+        CONSTRUCTION,
+    ]
+    .concat();
+    let wrong = mismatches(&fx, &probes);
+    eprintln!(
+        "cpp fixture: {resolved}/{total} refs bound; {}/{} probes correct",
+        probes.len() - wrong.len(),
+        probes.len()
+    );
+}
+
+/// Bound-ref rate and resolution-method mix on a real C++ tree:
+/// `SUTRA_CPP_CORPUS=/path/to/leveldb cargo test --test cpp-resolution-test
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a C++ corpus at $SUTRA_CPP_CORPUS"]
+fn corpus_resolution_rate() {
+    let Ok(corpus) = std::env::var("SUTRA_CPP_CORPUS") else {
+        return;
+    };
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Db::open_unchecked("cpp-corpus", db_dir.path()).unwrap();
+    let ws = WorkspaceEntry {
+        id: "cpp-corpus".to_string(),
+        root: corpus.into(),
+        languages: vec!["cpp".to_string()],
+        frozen: false,
+    };
+    let registry = LanguageRegistry::for_languages(&ws.languages);
+    pipeline::parse_workspace(
+        &ws,
+        &db,
+        &config(db_dir.path()),
+        &AtomicBool::new(false),
+        &registry,
+    )
+    .unwrap();
+    let mut resolved = 0;
+    let mut total = 0;
+    // Bound qualified refs whose target's qualified name ends with the
+    // written path: a precision proxy.
+    let mut on_path = 0;
+    let mut off_path = 0;
+    let mut by_kind: std::collections::BTreeMap<(String, bool), usize> = Default::default();
+    for f in db.all_files().unwrap() {
+        for r in db.find_refs_in_file(f.id).unwrap() {
+            if r.context_kind == "import" || r.resolved_local_target.is_some() {
+                continue;
+            }
+            let bound = r.target_symbol_id.is_some();
+            if let (Some(q), Some(id)) = (r.qualifier.as_deref(), r.target_symbol_id) {
+                let target = db.symbol_by_id(id).unwrap().unwrap();
+                let path = format!(
+                    "{}::{}",
+                    q.trim_start_matches("::"),
+                    r.unresolved_name.as_deref().unwrap_or(&target.short_name)
+                );
+                let qn = format!("::{}", target.qualified_name);
+                if qn.ends_with(&format!("::{path}")) {
+                    on_path += 1;
+                } else {
+                    off_path += 1;
+                    if off_path <= 20 {
+                        eprintln!(
+                            "  off path: {}:{} {path} -> {}",
+                            f.path, r.line, target.qualified_name
+                        );
+                    }
+                }
+            }
+            total += 1;
+            resolved += usize::from(bound);
+            let shape = match (r.qualifier.is_some(), r.receiver.as_deref()) {
+                (true, _) => "qualified",
+                (false, Some("this")) => "this",
+                (false, Some(_)) => "receiver",
+                (false, None) => "plain",
+            };
+            *by_kind
+                .entry((format!("{shape}/{}", r.context_kind), bound))
+                .or_default() += 1;
+        }
+    }
+    eprintln!("corpus: {resolved}/{total} refs bound");
+    eprintln!("  bound qualified refs on their written path: {on_path}, off it: {off_path}");
+    for ((kind, bound), n) in by_kind {
+        eprintln!(
+            "  {kind:<24} {:<10} {n}",
+            if bound { "bound" } else { "unbound" }
+        );
+    }
+}

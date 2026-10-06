@@ -88,6 +88,7 @@ fn sym(id: i64, qn: &str, sn: &str, kind: &str) -> SymbolEntry {
         kind: kind.to_string(),
         parent_symbol_id: None,
         file_id: 0,
+        declaration_only: false,
     }
 }
 
@@ -99,6 +100,7 @@ fn sym_in_file(id: i64, qn: &str, sn: &str, kind: &str, file_id: i64) -> SymbolE
         kind: kind.to_string(),
         parent_symbol_id: None,
         file_id,
+        declaration_only: false,
     }
 }
 
@@ -916,6 +918,7 @@ fn sym_with_parent(id: i64, qn: &str, sn: &str, kind: &str, parent_id: i64) -> S
         kind: kind.to_string(),
         parent_symbol_id: Some(parent_id),
         file_id: 0,
+        declaration_only: false,
     }
 }
 

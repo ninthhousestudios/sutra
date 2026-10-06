@@ -394,9 +394,13 @@ fn remove_at(symbols: &mut Vec<ExtractedSymbol>, path: &[usize]) -> ExtractedSym
 
 /// `ns::Foo` for `ns::Foo::bar`.
 fn member_scope(sym: &ExtractedSymbol) -> Option<&str> {
-    sym.qualified_name
-        .strip_suffix(sym.short_name.as_str())?
-        .strip_suffix("::")
+    scope_of(&sym.qualified_name, &sym.short_name)
+}
+
+/// The scope a symbol is qualified by: `ns::Foo` for `ns::Foo::bar`, `None`
+/// when it has none.
+pub(crate) fn scope_of<'q>(qualified_name: &'q str, short_name: &str) -> Option<&'q str> {
+    qualified_name.strip_suffix(short_name)?.strip_suffix("::")
 }
 
 fn find_class<'s>(symbols: &'s [ExtractedSymbol], qualified: &str) -> Option<&'s ExtractedSymbol> {

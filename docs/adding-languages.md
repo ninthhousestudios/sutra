@@ -403,10 +403,43 @@ Overloads share a `qualified_name` and differ by signature. The symbols table
 has no uniqueness constraint that blocks this, and `sutra_symbol` returns
 every overload.
 
-The resolver does no overload resolution: a call to `foo` links to **every**
-overload of `foo`. That over-reports callers but never misses one. Linking
-none would make `sutra_refs` and `sutra_impact` silently wrong for
-overloaded APIs.
+The resolver does no overload resolution. The intended policy is that a call
+to `foo` links to **every** overload of `foo`: that over-reports callers but
+never misses one, while linking none would make `sutra_refs` and
+`sutra_impact` silently wrong for overloaded APIs. **Not built yet:** a
+resolved ref carries one target, so today a call links to the first overload
+(definitions before declarations, then the referring file's).
+
+### Resolution
+
+Set in sutra/534 (`resolver.rs`, the `lang == "cpp"` arm of
+`resolve_single`):
+
+- **Qualified refs** (`ns::f`, `Foo::make`) bind only where the path leads.
+  `::x` is the global namespace. Otherwise the path is tried in each
+  enclosing scope, innermost first, then anywhere a symbol's qualified name
+  ends with it (this covers `using namespace` and base classes named from
+  another namespace). A path matching nothing in the workspace (`std::max`)
+  stays unresolved rather than binding a same-named workspace symbol.
+- **Unqualified names** search enclosing scopes outward: the enclosing class
+  (for an in-class or out-of-line member body, the member's class), each
+  enclosing namespace, then the global namespace. A name no scope declares
+  falls through to the shared by-name steps.
+- **Receiver calls** (`x.m()`, `p->m()`) bind only methods, as in Rust.
+  `this->m` looks in the enclosing class first.
+- **`Foo(args)`** is emitted as a `Call`. It binds the class, like
+  `new Foo(..)`, never the constructor `Foo::Foo`; a callable named `Foo`
+  still wins. The ref keeps its `Call` context so `sutra_impact` counts it.
+- **Declaration/definition pairs** resolve to the definition. The resolver
+  reads `declaration_only` through `SymbolEntry`.
+
+Known gaps: `using` directives and declarations aren't recorded by the
+parser, so unqualified names they bring in resolve by name alone. ADL,
+template-dependent names (`T::value`), namespace aliases and typedef'd
+qualifiers aren't modelled. A receiver call to a std method name (`v.size()`)
+binds any workspace method of that name; Rust has a `NameOnly` list for this
+and C++ does not. Classes hidden by export macros (`class GTEST_API_ Foo`)
+aren't extracted, so qualified refs to them stay unresolved.
 
 ### Templates
 
