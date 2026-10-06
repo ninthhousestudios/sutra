@@ -245,7 +245,6 @@ pub fn check_forbidden_patterns(
             continue;
         }
 
-        let matching_exts: Vec<&str> = adapter.pattern_extensions().to_vec();
         let scope_is_test_directed = constraint
             .scope
             .as_deref()
@@ -258,10 +257,12 @@ pub fn check_forbidden_patterns(
                 continue;
             }
 
-            let has_matching_ext = matching_exts
-                .iter()
-                .any(|ext| path.ends_with(&format!(".{ext}")));
-            if !has_matching_ext {
+            // Routed, not matched by suffix: a shared extension (`.h`) belongs
+            // to whichever grammar the workspace routes it to (sutra/532).
+            let routed_here = registry
+                .adapter_for_pattern_path(path)
+                .is_some_and(|a| a.language_id() == adapter.language_id());
+            if !routed_here {
                 continue;
             }
 
@@ -482,6 +483,43 @@ mod tests {
 
     fn pattern_constraints(toml: &str) -> Vec<Constraint> {
         parse_rules(toml).unwrap().all_constraints().0
+    }
+
+    #[test]
+    fn shared_extension_rules_follow_workspace_routing() {
+        // sutra/532: a `.h` belongs to the grammar the workspace routes it to.
+        // A cpp rule sees it in a cpp workspace; a C rule stops seeing it once
+        // the workspace declares cpp, because the header is C++ there.
+        let toml = r#"
+[[constraint]]
+kind = "forbidden_pattern"
+language = "cpp"
+query = "(class_specifier) @match"
+name = "no-class"
+
+[[constraint]]
+kind = "forbidden_pattern"
+language = "c"
+query = "(function_definition) @match"
+name = "no-c-fn"
+"#;
+        let cs = pattern_constraints(toml);
+        let header = "class Foo { };\nint add(int a, int b) { return a + b; }\n";
+        let names = |langs: &[&str]| {
+            let langs: Vec<String> = langs.iter().map(|l| l.to_string()).collect();
+            let registry = LanguageRegistry::for_languages(&langs);
+            let mut names: Vec<String> =
+                check_forbidden_patterns(&cs, &[("include/foo.h", header)], &registry)
+                    .into_iter()
+                    .filter_map(|f| f.constraint_name.map(|n| n.to_string()))
+                    .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        assert_eq!(names(&["c"]), vec!["no-c-fn"]);
+        assert_eq!(names(&["cpp"]), vec!["no-class"]);
+        assert_eq!(names(&["c", "cpp"]), vec!["no-class"]);
     }
 
     #[test]

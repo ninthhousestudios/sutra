@@ -275,6 +275,9 @@ pub struct FileRow {
 #[derive(Debug, Clone)]
 pub struct FileFingerprint {
     pub path: String,
+    /// Language the row was extracted under; a mismatch with the path's current
+    /// routing is drift even when the bytes match (sutra/532).
+    pub language: String,
     pub size_bytes: Option<i64>,
     pub mtime_ns: Option<i64>,
     pub content_hash: String,
@@ -2397,13 +2400,14 @@ impl Db {
     pub fn all_file_fingerprints(&self) -> Result<Vec<FileFingerprint>> {
         let conn = self.conn.lock();
         let mut stmt =
-            conn.prepare("SELECT path, size_bytes, mtime_ns, content_hash FROM files")?;
+            conn.prepare("SELECT path, size_bytes, mtime_ns, content_hash, language FROM files")?;
         let rows = stmt.query_map([], |row| {
             Ok(FileFingerprint {
                 path: row.get(0)?,
                 size_bytes: row.get(1)?,
                 mtime_ns: row.get(2)?,
                 content_hash: row.get(3)?,
+                language: row.get(4)?,
             })
         })?;
         let mut out = Vec::new();

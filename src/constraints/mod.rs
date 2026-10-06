@@ -193,6 +193,7 @@ pub fn constraint_coverage(
     pattern_only_paths: &[&str],
     component_names: &[&str],
     component_ids: &[&str],
+    registry: &crate::parser::adapter::LanguageRegistry,
 ) -> ConstraintCoverage {
     let glob_opts = MatchOptions {
         require_literal_separator: true,
@@ -247,15 +248,16 @@ pub fn constraint_coverage(
             vec![("allowed_in", total)]
         }
         ConstraintKind::ForbiddenPattern { language, .. } => {
-            let registry = crate::parser::adapter::default_registry();
-            let exts: Vec<&str> = registry
-                .adapter_for_language(language)
-                .map(|a| a.pattern_extensions().to_vec())
-                .unwrap_or_default();
+            // Same routing as evaluation, so a cpp rule counts `.h` files in
+            // a workspace that routes them to cpp (sutra/532).
             let lang_paths: Vec<&&str> = paths
                 .iter()
                 .chain(pattern_only_paths.iter())
-                .filter(|p| exts.iter().any(|ext| p.ends_with(&format!(".{ext}"))))
+                .filter(|p| {
+                    registry
+                        .adapter_for_pattern_path(p)
+                        .is_some_and(|a| a.language_id().eq_ignore_ascii_case(language))
+                })
                 .collect();
             let count = if let Some(scope) = &constraint.scope {
                 lang_paths
@@ -311,6 +313,7 @@ pub fn register_ratcheted_constraints(db: &Db, constraints: &[Constraint]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::adapter::default_registry;
     use crate::rules::Severity;
 
     fn make_constraint(kind: ConstraintKind) -> Constraint {
@@ -338,7 +341,7 @@ mod tests {
             "src/tools/orient.rs",
             "src/daemon.rs",
         ];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert_eq!(cov.fields, vec![("from", 2), ("to", 1)]);
         assert!(cov.dead_fields().is_empty());
     }
@@ -350,7 +353,7 @@ mod tests {
             to: "src/old_daemon.rs".into(),
         });
         let paths = vec!["src/tools/review.rs", "src/daemon.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert_eq!(cov.dead_fields(), vec!["to"]);
     }
 
@@ -361,7 +364,7 @@ mod tests {
             to: "src/daemon.rs".into(),
         });
         let paths = vec!["src/tools/review.rs", "src/daemon.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert_eq!(cov.dead_fields(), vec!["from"]);
     }
 
@@ -371,7 +374,7 @@ mod tests {
             from_component: "db".into(),
             to_component: "http".into(),
         });
-        let cov = constraint_coverage(&c, &[], &[], &["db"], &[]);
+        let cov = constraint_coverage(&c, &[], &[], &["db"], &[], &default_registry());
         assert_eq!(cov.dead_fields(), vec!["to_component"]);
     }
 
@@ -381,7 +384,14 @@ mod tests {
             from_component: "comp-id-abc".into(),
             to_component: "comp-id-xyz".into(),
         });
-        let cov = constraint_coverage(&c, &[], &[], &[], &["comp-id-abc", "comp-id-xyz"]);
+        let cov = constraint_coverage(
+            &c,
+            &[],
+            &[],
+            &[],
+            &["comp-id-abc", "comp-id-xyz"],
+            &default_registry(),
+        );
         assert!(cov.dead_fields().is_empty());
     }
 
@@ -391,7 +401,7 @@ mod tests {
             from_component: "db".into(),
             to_component: "comp-id-xyz".into(),
         });
-        let cov = constraint_coverage(&c, &[], &[], &["db"], &["comp-id-xyz"]);
+        let cov = constraint_coverage(&c, &[], &[], &["db"], &["comp-id-xyz"], &default_registry());
         assert!(cov.dead_fields().is_empty());
     }
 
@@ -402,7 +412,7 @@ mod tests {
             threshold: 10,
         });
         let paths = vec!["src/lib.rs", "src/main.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert_eq!(cov.dead_fields(), vec!["target"]);
     }
 
@@ -411,7 +421,7 @@ mod tests {
         let mut c = make_constraint(ConstraintKind::NoCycles);
         c.scope = Some("src/deleted/".into());
         let paths = vec!["src/lib.rs", "src/main.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert_eq!(cov.dead_fields(), vec!["scope"]);
     }
 
@@ -419,7 +429,7 @@ mod tests {
     fn coverage_no_cycles_without_scope_never_dead() {
         let c = make_constraint(ConstraintKind::NoCycles);
         let paths = vec!["src/lib.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert!(cov.dead_fields().is_empty());
     }
 
@@ -428,7 +438,7 @@ mod tests {
         let mut c = make_constraint(ConstraintKind::NoCycles);
         c.scope = Some("src/**".into());
         let paths = vec!["src/lib.rs", "src/core/graph.rs", "tests/it.rs"];
-        let cov = constraint_coverage(&c, &paths, &[], &[], &[]);
+        let cov = constraint_coverage(&c, &paths, &[], &[], &[], &default_registry());
         assert!(cov.dead_fields().is_empty());
         assert_eq!(cov.total_matched(), 2);
     }

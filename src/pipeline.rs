@@ -335,11 +335,15 @@ fn parse_single_file(
     // is the only extractor-staleness signal: an earlier "NULL language_attrs
     // means pre-migration row" gate re-extracted every file holding a symbol
     // kind whose extractor legitimately emits no attrs, on every parse (sutra/431).
+    // A routing change invalidates them too: a row stored under another language
+    // (the workspace added cpp, sending `.h` to the C++ grammar) is re-extracted
+    // even though its bytes are unchanged (sutra/532).
     if !force_reparse
         && trust_mtime
         && let Some(ns) = mtime_ns
         && let Some(ref ex) = existing
         && ex.mtime_ns == Some(ns)
+        && ex.language == language
     {
         return Ok(None);
     }
@@ -379,6 +383,7 @@ fn parse_single_file(
     if !force_reparse
         && let Some(ref ex) = existing
         && ex.content_hash == content_hash
+        && ex.language == language
     {
         return Ok(None);
     }
@@ -735,7 +740,7 @@ pub fn parse_workspace(
         }
 
         let (resolved_count, unresolved_count, skipped_count) =
-            post_parse_sequence(db, &workspace.root, &registry.boundary_multipliers())?;
+            post_parse_sequence(db, &workspace.root, registry)?;
         Ok(PostParseResult::Full {
             resolved_count,
             unresolved_count,
@@ -837,7 +842,12 @@ pub fn parse_workspace(
     })
 }
 
-fn entity_change_walk(db: &Db, workspace_root: &Path, max_commits: u32) -> Result<usize> {
+fn entity_change_walk(
+    db: &Db,
+    workspace_root: &Path,
+    registry: &LanguageRegistry,
+    max_commits: u32,
+) -> Result<usize> {
     use crate::db::entity_changes::EntityChangeRow;
     use crate::tools::symbol_diff::{self, ChangeKind};
 
@@ -889,6 +899,7 @@ fn entity_change_walk(db: &Db, workspace_root: &Path, max_commits: u32) -> Resul
         for entry in &changed_files {
             let symbol_changes = match symbol_diff::diff_file(
                 workspace_root,
+                registry,
                 &entry.path,
                 entry.old_path.as_deref(),
                 &parent,
@@ -1163,8 +1174,9 @@ fn recluster_unchanged(
 fn post_parse_sequence(
     db: &Db,
     workspace_root: &Path,
-    boundary_multipliers: &HashMap<String, f64>,
+    registry: &LanguageRegistry,
 ) -> Result<(i64, i64, i64)> {
+    let boundary_multipliers = &registry.boundary_multipliers();
     let (resolved_count, unresolved_count, skipped_count) = resolve_references(db, workspace_root)?;
 
     let files = db.all_files()?;
@@ -1182,7 +1194,7 @@ fn post_parse_sequence(
         let churn_map = ingestion.churn;
         log_phase_rss("post_parse:cochange_done");
 
-        match entity_change_walk(db, workspace_root, 500) {
+        match entity_change_walk(db, workspace_root, registry, 500) {
             Ok(count) if count > 0 => info!(count, "indexed entity changes"),
             Ok(_) => {}
             Err(e) => warn!("entity change walk failed: {e}"),

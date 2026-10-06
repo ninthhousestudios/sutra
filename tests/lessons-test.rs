@@ -2813,6 +2813,7 @@ fn import_pattern_surfaces_for_greenfield_python() {
         .unwrap();
 
     let parsed = sutra::guard::parse_proposed(
+        &sutra::parser::adapter::default_registry(),
         "app/models.py",
         "import os\nfrom django.db import models\n\nclass Thing(models.Model):\n    pass\n",
     )
@@ -2845,6 +2846,7 @@ fn import_pattern_surfaces_for_greenfield_typescript() {
         .unwrap();
 
     let parsed = sutra::guard::parse_proposed(
+        &sutra::parser::adapter::default_registry(),
         "web/app.ts",
         "import { z } from 'zod';\nexport const S = z.object({});\n",
     )

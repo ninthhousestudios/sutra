@@ -346,16 +346,36 @@ construction, so `adapter_for_extension` keeps its signature.
 `default_registry()` has no workspace context and keeps `.h → c`, so
 behavior without a workspace is unchanged.
 
-- The pipeline, freshness and the MCP tools build the scoped registry from
-  `workspace.languages`.
-- The guard builds it from `SELECT DISTINCT language FROM files`. This covers
-  proposed files that aren't indexed yet.
+- The pipeline, freshness, the CLI and the MCP parse paths build the scoped
+  registry from `workspace.languages`.
+- The guard builds it from `SELECT DISTINCT language FROM files`
+  (`guard::indexed_registry`). This covers proposed files that aren't indexed
+  yet. Tools that hold a database but no workspace entry (review, constraints,
+  `sutra_similar`) use the same source via `LanguageRegistry::for_index`.
+- Every adapter stays registered in a scoped registry; only path → adapter
+  resolution moves. Lookups by stored `files.language` or by a rule's
+  `language` are unaffected.
+- `extensions_for_languages` follows the routing, so a cpp-only workspace
+  walks `.h` and `.c`.
+- `symbol_diff` (`diff_file`, `diff_files`) takes the registry rather than the
+  global `language_for_path`, which stays default-routed for path-only callers
+  with no workspace.
 - `any_language_is_test_path` unions every adapter's rules and never picks a
   grammar, so it is unaffected.
 
-Changing a workspace's `languages` changes which grammar its `.h` files get,
-and so changes their symbol ids. Freshness must treat a stored
-`files.language` that differs from the resolved language as stale.
+**Pattern rules follow the routing.** A `forbidden_pattern` rule applies to a
+path only when the registry routes the path to the rule's language
+(`adapter_for_pattern_path`), and rule coverage counts the same way. A
+`language = "cpp"` rule therefore matches `.h` in a cpp or mixed workspace,
+and a `language = "c"` rule stops matching `.h` once the workspace declares
+cpp, since the header is C++ there.
+
+**Routing changes force a reparse.** Changing a workspace's `languages`
+changes which grammar its `.h` files get, and so changes their symbol ids.
+The drift probe reports a file whose stored `files.language` differs from its
+routed language as `changed`, whatever its bytes. `parse_single_file` skips
+neither the mtime nor the content-hash short-circuit for such a row. Both the
+incremental and the full parse therefore re-extract it.
 
 ### Declarations vs definitions
 

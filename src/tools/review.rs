@@ -60,9 +60,9 @@ pub fn handle(
     let scope = worktree_overlay(workspace_root, resolve_diff_entries(workspace_root, mode)?)?;
     let changed_paths = scope.paths();
     let (base_revision, head_revision) = (&scope.base_revision, &scope.head_revision);
-    let changed_symbols = changed_symbols(db, workspace_root, &scope)?;
+    let registry = LanguageRegistry::for_index(db)?;
+    let changed_symbols = changed_symbols(db, workspace_root, &registry, &scope)?;
 
-    let registry = crate::parser::adapter::default_registry();
     // One snapshot for paths, hunks, content and the event patch (sutra/495).
     let content = scope.content();
     let (findings, findings_error) = match diff_added_lines(workspace_root, base_revision, content)
@@ -211,10 +211,12 @@ impl DiffScope {
 pub fn changed_symbols(
     db: &Db,
     workspace_root: &Path,
+    registry: &LanguageRegistry,
     scope: &DiffScope,
 ) -> Result<ChangedSymbols> {
     let diff = crate::tools::symbol_diff::diff_files(
         workspace_root,
+        registry,
         &scope.entries,
         &scope.base_revision,
         scope.head_revision.as_deref(),

@@ -127,7 +127,7 @@ pub fn handle(
         registry,
     );
 
-    let changed_symbols = review::changed_symbols(db, workspace_root, &scope)?;
+    let changed_symbols = review::changed_symbols(db, workspace_root, registry, &scope)?;
 
     let (blocking, below_threshold): (Vec<_>, Vec<_>) = findings
         .constraint_violations

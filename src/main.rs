@@ -246,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ws = workspace::resolve_workspace(&ws_config, &ws_id)?;
             let db = sutra::db::Db::open_for_workspace(ws, &config.db_dir)?;
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let registry = sutra::parser::adapter::default_registry();
+            let registry = sutra::parser::adapter::LanguageRegistry::for_languages(&ws.languages);
             let snapshot = sutra::pipeline::parse_workspace(ws, &db, &config, &cancel, &registry)?;
             let resolvable = snapshot.resolved_count + snapshot.unresolved_count;
             let pct = if resolvable > 0 {
@@ -557,7 +557,8 @@ fn maybe_reparse_cwd(
         let _mark = mark;
         let result = tokio::task::spawn_blocking(move || {
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let registry = sutra::parser::adapter::default_registry();
+            let registry =
+                sutra::parser::adapter::LanguageRegistry::for_languages(&entry.languages);
             sutra::pipeline::parse_workspace(&entry, &db, &config, &cancel, &registry)
         })
         .await;
@@ -782,7 +783,7 @@ fn cmd_check(
     let ws = workspace::resolve_workspace(&ws_config, &cwd_str)?;
     let db = Db::open_for_workspace(ws, &config.db_dir)?;
     let ws_root = std::path::Path::new(&ws.root);
-    let registry = sutra::parser::adapter::default_registry();
+    let registry = sutra::parser::adapter::LanguageRegistry::for_languages(&ws.languages);
 
     // A gate that reads a stale index gives false confidence, so refresh before
     // evaluating — but mirror the MCP query path (refresh_before_answer) rather
@@ -865,7 +866,7 @@ fn cmd_firings(
     let cwd = std::env::current_dir()?;
     let ws = workspace::resolve_workspace(&ws_config, &cwd.to_string_lossy())?;
     let db = Db::open_for_workspace(ws, &config.db_dir)?;
-    let registry = sutra::parser::adapter::default_registry();
+    let registry = sutra::parser::adapter::LanguageRegistry::for_languages(&ws.languages);
     let out = sutra::tools::firings::handle(
         &db,
         std::path::Path::new(&ws.root),
@@ -898,7 +899,7 @@ fn cmd_release_pack(
     if !ws.frozen {
         eprintln!("parsing {} before building the release pack…", ws.id);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let registry = sutra::parser::adapter::default_registry();
+        let registry = sutra::parser::adapter::LanguageRegistry::for_languages(&ws.languages);
         sutra::pipeline::parse_workspace(ws, &db, config, &cancel, &registry)?;
     }
     print!(

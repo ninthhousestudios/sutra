@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::constraints::check::{self, CheckOutcome, DiffImportEdges, EvalScope, FactsSource};
 use crate::parser::ParseResult;
-use crate::parser::adapter::language_for_path;
+use crate::parser::adapter::LanguageRegistry;
 use crate::rules::{self, Severity};
 
 mod session_dedup;
@@ -279,10 +279,7 @@ fn lessons_for_proposed_in(
         .map(|p| p.imports.iter().map(|i| i.raw_path.as_str()).collect())
         .unwrap_or_default();
 
-    let ws_langs: Vec<String> = conn
-        .prepare("SELECT DISTINCT language FROM files")
-        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-        .unwrap_or_default();
+    let ws_langs = indexed_languages(conn);
 
     let ctx = crate::lessons::MatchContext {
         symbol_name: "",
@@ -571,8 +568,27 @@ pub fn edit_touched_symbols<'a>(
         .collect()
 }
 
-pub fn parse_proposed(rel_path: &str, proposed_content: &str) -> Option<ParseResult> {
-    let language = language_for_path(rel_path)?;
+/// Languages the index holds — the guard's stand-in for the workspace's
+/// declared languages, which it never loads. Covers proposed files that are not
+/// indexed yet. Empty on a read failure, which routes as the default registry.
+fn indexed_languages(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT DISTINCT language FROM files")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .unwrap_or_default()
+}
+
+/// The registry the guard routes paths with: shared extensions (`.h`) resolve
+/// as they do for the workspace's own parse (sutra/532).
+pub fn indexed_registry(conn: &Connection) -> LanguageRegistry {
+    LanguageRegistry::for_languages(&indexed_languages(conn))
+}
+
+pub fn parse_proposed(
+    registry: &LanguageRegistry,
+    rel_path: &str,
+    proposed_content: &str,
+) -> Option<ParseResult> {
+    let language = registry.language_for_path(rel_path)?;
     // swallow: mid-edit proposed content may not parse; the guard then falls
     // back to the indexed state, same as an unparseable tree below.
     let result = crate::parser::parse_file(proposed_content, language, rel_path).ok()?;
@@ -641,7 +657,8 @@ pub fn extract_proposed_imports(
     file_id: i64,
     result: &ParseResult,
 ) -> Option<ProposedImports> {
-    let language = language_for_path(rel_path)?;
+    // The grammar parse_proposed routed the file to.
+    let language = result.language.as_str();
 
     let layout = if language == "rust" {
         Some(crate::rust_imports::parse_workspace_layout(project_root))
@@ -741,9 +758,11 @@ fn proposed_import_delta(
         }
         Err(_) => return delta,
     };
-    let Some(base) = parse_proposed(rel_path, &on_disk).and_then(|parsed| {
-        extract_proposed_imports(conn, project_root, rel_path, file_id, &parsed)
-    }) else {
+    let Some(base) =
+        parse_proposed(&indexed_registry(conn), rel_path, &on_disk).and_then(|parsed| {
+            extract_proposed_imports(conn, project_root, rel_path, file_id, &parsed)
+        })
+    else {
         return delta;
     };
     delta.base_edges.extend(base.edges);
@@ -759,7 +778,7 @@ pub fn check_proposed_file_constraints(
     proposed_outgoing: &[(i64, i64)],
     proposed_externals: &[(String, String, bool)],
 ) -> CheckOutcome {
-    let registry = crate::parser::adapter::default_registry();
+    let registry = indexed_registry(conn);
     let mut edges: Vec<(i64, i64)> = proposed_outgoing.to_vec();
     edges.extend(get_incoming_edges(conn, file_id));
     // The base-side extraction re-reads and re-parses the file on every edit;
@@ -816,7 +835,7 @@ pub fn check_file_constraints(
     project_root: &Path,
     file_id: i64,
 ) -> CheckOutcome {
-    let registry = crate::parser::adapter::default_registry();
+    let registry = indexed_registry(conn);
     check::evaluate(
         &FactsSource::RawConn(conn),
         project_root,
@@ -858,7 +877,7 @@ pub fn check_proposed_patterns(
     use crate::rules::{self, ConstraintKind};
     use crate::waivers;
 
-    let registry = crate::parser::adapter::default_registry();
+    let registry = indexed_registry(conn);
 
     let mut loaded_rules = match rules::load_rules(project_root) {
         Ok(r) => r,
@@ -1274,20 +1293,29 @@ pub fn uninstall() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use crate::constraints::FindingDelta;
+    use crate::parser::adapter::default_registry;
     use crate::rules::Severity;
 
     #[test]
     fn parse_proposed_extracts_imports_beyond_rust_and_dart() {
-        let py = parse_proposed("app/models.py", "import os\nfrom django.db import models\n")
-            .expect("python content should parse");
+        let py = parse_proposed(
+            &default_registry(),
+            "app/models.py",
+            "import os\nfrom django.db import models\n",
+        )
+        .expect("python content should parse");
         let py_imports: Vec<&str> = py.imports.iter().map(|i| i.raw_path.as_str()).collect();
         assert!(
             py_imports.iter().any(|i| i.contains("django")),
             "expected a django import, got {py_imports:?}"
         );
 
-        let ts = parse_proposed("web/app.ts", "import { z } from 'zod';\n")
-            .expect("typescript content should parse");
+        let ts = parse_proposed(
+            &default_registry(),
+            "web/app.ts",
+            "import { z } from 'zod';\n",
+        )
+        .expect("typescript content should parse");
         let ts_imports: Vec<&str> = ts.imports.iter().map(|i| i.raw_path.as_str()).collect();
         assert!(
             ts_imports.iter().any(|i| i.contains("zod")),
@@ -1514,7 +1542,7 @@ mod tests {
             content: None,
         };
         let proposed = build_proposed_content(&edit, root, rel).unwrap();
-        let parsed = parse_proposed(rel, &proposed).unwrap();
+        let parsed = parse_proposed(&default_registry(), rel, &proposed).unwrap();
         let touched = edit_touched_symbols(&edit, root, rel, &parsed);
         assert!(
             touched.iter().any(|s| s.contains("alpha")),
@@ -1532,7 +1560,7 @@ mod tests {
             new_string: None,
             content: Some(current.into()),
         };
-        let parsed_all = parse_proposed(rel, current).unwrap();
+        let parsed_all = parse_proposed(&default_registry(), rel, current).unwrap();
         let all = edit_touched_symbols(&write, root, rel, &parsed_all);
         assert!(
             all.iter().any(|s| s.contains("alpha")) && all.iter().any(|s| s.contains("beta")),
@@ -1558,7 +1586,12 @@ mod tests {
         let id = seed_symbol_lesson(dir.path(), "alpha");
         let conn = Connection::open_in_memory().unwrap();
         let root = std::path::Path::new("/tmp/proj");
-        let parsed = parse_proposed("src/foo.rs", "fn alpha() {}\nfn beta() {}\n").unwrap();
+        let parsed = parse_proposed(
+            &default_registry(),
+            "src/foo.rs",
+            "fn alpha() {}\nfn beta() {}\n",
+        )
+        .unwrap();
 
         // Touching alpha surfaces the alpha-anchored lesson through the guard.
         let hit = lessons_for_proposed_in(
@@ -2284,7 +2317,7 @@ name = "bad-rule-targets-member"
         )
         .unwrap();
         let content = "use axum::Router;\nuse crate::render;\nuse std::fmt;\n\nfn f() {}\n";
-        let parsed = parse_proposed("report/src/lib.rs", content).unwrap();
+        let parsed = parse_proposed(&default_registry(), "report/src/lib.rs", content).unwrap();
         let pi =
             extract_proposed_imports(&conn, dir.path(), "report/src/lib.rs", 1, &parsed).unwrap();
         let crates: Vec<&str> = pi.externals.iter().map(|(_, c, _)| c.as_str()).collect();
@@ -2332,7 +2365,8 @@ name = "tabs-use-kernel-not-runner"
             .unwrap();
 
         let proposed = "import '../core/kernel.dart';\n\nclass Provider {}\n";
-        let parsed = parse_proposed("lib/tabs/provider.dart", proposed).unwrap();
+        let parsed =
+            parse_proposed(&default_registry(), "lib/tabs/provider.dart", proposed).unwrap();
         let pi = extract_proposed_imports(&conn, dir.path(), "lib/tabs/provider.dart", 1, &parsed)
             .unwrap();
 
@@ -2359,7 +2393,8 @@ name = "tabs-use-kernel-not-runner"
         let (conn, dir) = setup_dart_constraint_db();
 
         let proposed = "import '../core/runner.dart';\n\nclass Provider {}\n";
-        let parsed = parse_proposed("lib/tabs/provider.dart", proposed).unwrap();
+        let parsed =
+            parse_proposed(&default_registry(), "lib/tabs/provider.dart", proposed).unwrap();
         let pi = extract_proposed_imports(&conn, dir.path(), "lib/tabs/provider.dart", 1, &parsed)
             .unwrap();
 
@@ -2578,7 +2613,7 @@ threshold = 10
     /// Proposed outgoing edges of `src/editor.rs` (id 1), via the guard's own
     /// extractor.
     fn proposed_editor_edges(conn: &Connection, dir: &Path, content: &str) -> Vec<(i64, i64)> {
-        let parsed = parse_proposed("src/editor.rs", content).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/editor.rs", content).unwrap();
         extract_proposed_imports(conn, dir, "src/editor.rs", 1, &parsed)
             .unwrap()
             .edges
@@ -2905,7 +2940,7 @@ innocent = { package = "arrow-core", version = "1" }
         let conn = setup_signature_db();
         insert_symbol(&conn, 1, "do_thing", Some("abc123"), Some("pub"));
         let code = "pub fn do_thing(x: i32) -> bool {\n    x > 0\n}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         let proposed_flat = crate::parser::flatten_symbols(&parsed.symbols);
         assert_eq!(proposed_flat.len(), 1);
         let sym = proposed_flat[0];
@@ -2922,7 +2957,7 @@ innocent = { package = "arrow-core", version = "1" }
         let conn = setup_signature_db();
         insert_symbol(&conn, 1, "do_thing", Some("old_hash"), Some("pub"));
         let code = "pub fn do_thing(x: i32, y: i32) -> bool {\n    x > y\n}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         assert!(!is_signature_preserving(&conn, 1, &parsed));
     }
 
@@ -2930,7 +2965,7 @@ innocent = { package = "arrow-core", version = "1" }
     fn visibility_change_not_preserving() {
         let conn = setup_signature_db();
         let code = "pub(crate) fn do_thing(x: i32) -> bool {\n    x > 0\n}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         let sym = &crate::parser::flatten_symbols(&parsed.symbols)[0];
         // Same signature_hash but different visibility
         insert_symbol(
@@ -2949,7 +2984,7 @@ innocent = { package = "arrow-core", version = "1" }
         insert_symbol(&conn, 1, "do_thing", Some("abc"), Some("pub"));
         insert_symbol(&conn, 1, "helper", Some("def"), None);
         let code = "pub fn do_thing(x: i32) -> bool {\n    x > 0\n}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         let sym = &crate::parser::flatten_symbols(&parsed.symbols)[0];
         conn.execute(
             "UPDATE symbols SET signature_hash = ?1, visibility = ?2 WHERE qualified_name = 'do_thing'",
@@ -2962,7 +2997,7 @@ innocent = { package = "arrow-core", version = "1" }
     fn new_symbol_added_is_preserving() {
         let conn = setup_signature_db();
         let code = "pub fn do_thing(x: i32) -> bool {\n    x > 0\n}\nfn helper() {}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         let sym = crate::parser::flatten_symbols(&parsed.symbols)
             .into_iter()
             .find(|s| s.qualified_name == "do_thing")
@@ -2981,7 +3016,7 @@ innocent = { package = "arrow-core", version = "1" }
     fn no_indexed_symbols_is_preserving() {
         let conn = setup_signature_db();
         let code = "fn new_thing() {}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         assert!(is_signature_preserving(&conn, 1, &parsed));
     }
 
@@ -3001,7 +3036,7 @@ innocent = { package = "arrow-core", version = "1" }
         ).unwrap();
         // Proposed content only has the impl, struct deleted
         let code = "impl Foo {\n    fn bar() {}\n}\n";
-        let parsed = parse_proposed("src/lib.rs", code).unwrap();
+        let parsed = parse_proposed(&default_registry(), "src/lib.rs", code).unwrap();
         assert!(!is_signature_preserving(&conn, 1, &parsed));
     }
 

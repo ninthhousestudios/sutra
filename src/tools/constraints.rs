@@ -118,14 +118,12 @@ fn handle_list(db: &Db, workspace_root: &Path) -> Result<serde_json::Value> {
     // Unindexed stubs are absent from the files table, so a stub-only pattern
     // rule would report zero coverage and be flagged inert — contradicting the
     // violations action, which does scan them.
+    let registry = crate::parser::adapter::LanguageRegistry::for_index(db)?;
     let has_patterns = all_constraints
         .iter()
         .any(|c| matches!(c.kind, ConstraintKind::ForbiddenPattern { .. }));
     let stub_paths: Vec<String> = if has_patterns {
-        crate::constraints::patterns::scan_pattern_only_files(
-            workspace_root,
-            &crate::parser::adapter::default_registry(),
-        )
+        crate::constraints::patterns::scan_pattern_only_files(workspace_root, &registry)
     } else {
         Vec::new()
     };
@@ -180,6 +178,7 @@ fn handle_list(db: &Db, workspace_root: &Path) -> Result<serde_json::Value> {
                 &stub_path_refs,
                 &component_names,
                 &component_ids,
+                &registry,
             );
             let coverage_fields: serde_json::Map<String, serde_json::Value> = coverage
                 .fields
@@ -241,7 +240,7 @@ fn handle_violations(
     workspace_root: &Path,
     dd_engine: Option<&DdEngine>,
 ) -> Result<serde_json::Value> {
-    let registry = crate::parser::adapter::default_registry();
+    let registry = crate::parser::adapter::LanguageRegistry::for_index(db)?;
     let outcome = check::evaluate(
         &FactsSource::DdBacked { db, dd_engine },
         workspace_root,
@@ -508,7 +507,7 @@ fn handle_baseline(
         .as_deref()
         .ok_or_else(|| SutraError::Internal("baseline requires acked_by".into()))?;
 
-    let registry = crate::parser::adapter::default_registry();
+    let registry = crate::parser::adapter::LanguageRegistry::for_index(db)?;
     let mut rules_loaded = rules::load_rules(workspace_root)?;
     let (all_constraints, _errors) = rules_loaded.all_constraints();
     let (constraint_id, constraint_name) = resolve_constraint(
@@ -636,7 +635,7 @@ fn handle_ack(db: &Db, workspace_root: &Path, args: &ConstraintsArgs) -> Result<
         ));
     }
 
-    let registry = crate::parser::adapter::default_registry();
+    let registry = crate::parser::adapter::LanguageRegistry::for_index(db)?;
     let mut rules_loaded = rules::load_rules(workspace_root)?;
     let (all_constraints, _errors) = rules_loaded.all_constraints();
     let (constraint_id, constraint_name) = resolve_constraint(
@@ -799,7 +798,7 @@ fn handle_ack_cycle(
     // Re-verify: the file-set must name a cycle the live report actually shows, so
     // a wrong or stale set cannot strand an inert ack. The finding also carries the
     // cycle's constraint identity (an owned rule id, or the reserved builtin).
-    let registry = crate::parser::adapter::default_registry();
+    let registry = crate::parser::adapter::LanguageRegistry::for_index(db)?;
     let outcome = check::evaluate(
         &FactsSource::DdBacked { db, dd_engine },
         workspace_root,
@@ -992,7 +991,14 @@ from = "python/**"
 to = "src/**"
 "#;
         let c = &parse_rules(toml).unwrap().all_constraints().0[0];
-        let cov = constraint_coverage(c, &[], &["python/api.pyi"], &[], &[]);
+        let cov = constraint_coverage(
+            c,
+            &[],
+            &["python/api.pyi"],
+            &[],
+            &[],
+            &crate::parser::adapter::default_registry(),
+        );
         assert_eq!(cov.total_matched(), 0);
     }
 

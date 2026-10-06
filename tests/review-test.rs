@@ -1711,13 +1711,13 @@ fn changed_symbols_scope_to_the_edited_method() {
 
     let worktree = review::resolve_diff_entries(root, "unstaged").unwrap();
     assert_eq!(
-        summary(&review::changed_symbols(&db, root, &worktree).unwrap()),
+        summary(&review::changed_symbols(&db, root, &default_registry(), &worktree).unwrap()),
         expected
     );
 
     git(&["commit", "-q", "--no-verify", "-am", "two"]);
     let range = review::resolve_diff_entries(root, "HEAD~1..HEAD").unwrap();
-    let changed = review::changed_symbols(&db, root, &range).unwrap();
+    let changed = review::changed_symbols(&db, root, &default_registry(), &range).unwrap();
     assert_eq!(summary(&changed), expected);
     let cd = changed.files[0].changes[0].callee_diff.as_ref().unwrap();
     assert_eq!(

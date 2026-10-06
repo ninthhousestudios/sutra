@@ -301,7 +301,8 @@ impl SutraServer {
         let result = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _mark = mark;
-            let registry = crate::parser::adapter::default_registry();
+            let registry =
+                crate::parser::adapter::LanguageRegistry::for_languages(&entry_bg.languages);
             if stamp_mismatch {
                 // Extractor changed: a full walk re-extracts every file and
                 // re-records the stamp, and subsumes any pending content drift.
@@ -830,11 +831,8 @@ impl SutraServer {
         // off the async executor, so a slow query stalls no other tool (sutra/510).
         let (ctx, result) = tokio::task::spawn_blocking(move || {
             let _parse_guard = parse_guard;
-            let result = tools::similar::handle(
-                ctx.db(),
-                ctx.workspace_root(),
-                &crate::parser::adapter::default_registry(),
-                &args,
+            let result = crate::parser::adapter::LanguageRegistry::for_index(ctx.db()).and_then(
+                |registry| tools::similar::handle(ctx.db(), ctx.workspace_root(), &registry, &args),
             );
             (ctx, result)
         })
@@ -885,7 +883,9 @@ impl SutraServer {
                         let _guard = guard;
                         let _mark = mark;
                         let cancel = AtomicBool::new(false);
-                        let registry = crate::parser::adapter::default_registry();
+                        let registry = crate::parser::adapter::LanguageRegistry::for_languages(
+                            &entry_bg.languages,
+                        );
                         crate::pipeline::parse_workspace(
                             &entry_bg, &db_bg, &config_bg, &cancel, &registry,
                         )
@@ -937,7 +937,8 @@ impl SutraServer {
                     let _guard = guard;
                     let _mark = mark;
                     let cancel = AtomicBool::new(false);
-                    let registry = crate::parser::adapter::default_registry();
+                    let registry =
+                        crate::parser::adapter::LanguageRegistry::for_languages(&entry.languages);
                     tools::parse::handle(&entry, &db_bg, &config, &cancel, &registry)
                 })
                 .await

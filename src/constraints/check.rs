@@ -395,6 +395,7 @@ fn evaluate_dd(
                 &stub_path_refs,
                 &component_names,
                 &component_ids,
+                registry,
             );
             let dead = coverage.dead_fields();
             if !dead.is_empty() {

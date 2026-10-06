@@ -215,9 +215,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Parsed before the file_row bail below: for a brand-new file there is no
     // indexed row, and that greenfield case is exactly the one lessons need to
     // reach. parse_proposed depends only on path + content, not on file_id.
+    let registry = guard::indexed_registry(&conn);
     let parsed_result = proposed
         .as_deref()
-        .and_then(|p| guard::parse_proposed(&rel_path, p));
+        .and_then(|p| guard::parse_proposed(&registry, &rel_path, p));
 
     // Pattern constraint check (introduced-only) — doesn't need file_id.
     if let Some(ref proposed_content) = proposed {
@@ -416,7 +417,7 @@ fn log_guard_blocks(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let registry = sutra::parser::adapter::default_registry();
+        let registry = guard::indexed_registry(&conn);
         Ok(sutra::tools::firings::record_guard_blocks(
             &conn,
             project_root,
@@ -475,7 +476,7 @@ fn run_check_constraints(staged: bool) -> Result<bool, Box<dyn std::error::Error
     let db = sutra::db::Db::open_unchecked(&ws_id, &db_dir)?;
 
     let mode = if staged { "staged" } else { "branch" };
-    let registry = sutra::parser::adapter::default_registry();
+    let registry = sutra::parser::adapter::LanguageRegistry::for_index(&db)?;
     let report =
         sutra::tools::check::handle(&db, &project_root, mode, Severity::Blocking, &registry)?;
 

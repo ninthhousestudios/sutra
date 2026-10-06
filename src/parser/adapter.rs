@@ -198,6 +198,13 @@ pub trait LanguageAdapter: Send + Sync {
     }
 }
 
+/// Extensions more than one grammar parses, each with its candidate languages
+/// in preference order. A workspace-scoped registry routes the extension to the
+/// first candidate the workspace declares (sutra/525, docs/adding-languages.md
+/// "Routing shared extensions"). Without workspace context the claiming
+/// adapter's own registration stands: `.h` and `.c` stay C.
+const SHARED_EXTENSIONS: &[(&str, &[&str])] = &[("h", &["cpp", "c"]), ("c", &["c", "cpp"])];
+
 pub struct LanguageRegistry {
     adapters: Vec<Box<dyn LanguageAdapter>>,
     ext_map: HashMap<String, usize>,
@@ -215,6 +222,34 @@ impl LanguageRegistry {
             adapters: Vec::new(),
             ext_map: HashMap::new(),
         }
+    }
+
+    /// The default registry with every shared extension routed for a workspace
+    /// declaring `langs`. Every adapter stays registered, so lookups by language
+    /// (stored `files.language`, rule `language = ...`) are unaffected; only
+    /// path → adapter resolution changes. A shared extension none of whose
+    /// candidates is declared keeps its default owner — the workspace walk
+    /// never yields it anyway.
+    pub fn for_languages(langs: &[String]) -> Self {
+        let mut r = default_registry();
+        let declared = |lang: &str| langs.iter().any(|l| l.eq_ignore_ascii_case(lang));
+        for &(ext, candidates) in SHARED_EXTENSIONS {
+            let routed = candidates
+                .iter()
+                .find(|c| declared(c))
+                .and_then(|c| r.adapters.iter().position(|a| a.language_id() == *c));
+            if let Some(idx) = routed {
+                r.ext_map.insert(ext.to_string(), idx);
+            }
+        }
+        r
+    }
+
+    /// [`Self::for_languages`] over the languages the index holds — for callers
+    /// that have a database but no workspace entry. Matches the workspace's own
+    /// routing whenever the index has a file of every declared language.
+    pub fn for_index(db: &crate::db::Db) -> Result<Self> {
+        Ok(Self::for_languages(&db.distinct_languages()?))
     }
 
     pub fn register(&mut self, adapter: Box<dyn LanguageAdapter>) {
@@ -246,6 +281,11 @@ impl LanguageRegistry {
         self.adapter_for_extension(ext)
     }
 
+    /// Language id `path` routes to under this registry.
+    pub fn language_for_path(&self, path: impl AsRef<std::path::Path>) -> Option<&str> {
+        self.adapter_for_path(path).map(|a| a.language_id())
+    }
+
     pub fn adapter_for_language(&self, lang: &str) -> Option<&dyn LanguageAdapter> {
         self.adapters
             .iter()
@@ -253,30 +293,39 @@ impl LanguageRegistry {
             .map(|a| a.as_ref())
     }
 
+    /// Extensions this registry routes to one of `langs` — the walk filter. A
+    /// shared extension counts for the language it is routed to, so a cpp-only
+    /// scoped registry yields `.h` and `.c` while the default one does not.
     pub fn extensions_for_languages(&self, langs: &[String]) -> Vec<&str> {
-        self.adapters
+        let mut exts: Vec<&str> = self
+            .ext_map
             .iter()
-            .filter(|a| {
+            .filter(|&(_, &idx)| {
                 langs
                     .iter()
-                    .any(|l| l.eq_ignore_ascii_case(a.language_id()))
+                    .any(|l| l.eq_ignore_ascii_case(self.adapters[idx].language_id()))
             })
-            .flat_map(|a| a.extensions().iter().copied())
-            .collect()
+            .map(|(ext, _)| ext.as_str())
+            .collect();
+        exts.sort_unstable();
+        exts
     }
 
-    /// The adapter whose pattern-eligible extensions cover `path` — unlike
-    /// [`Self::adapter_for_extension`], this also resolves unindexed stubs
-    /// (`.pyi`).
+    /// The adapter that pattern rules evaluate `path` under: the indexed route
+    /// first (so a shared extension follows the workspace's routing), then the
+    /// unindexed stubs (`.pyi`) that [`Self::adapter_for_extension`] never
+    /// resolves.
     pub fn adapter_for_pattern_path(&self, path: &str) -> Option<&dyn LanguageAdapter> {
-        self.adapters
-            .iter()
-            .find(|a| {
-                a.pattern_extensions()
-                    .iter()
-                    .any(|ext| path.ends_with(&format!(".{ext}")))
-            })
-            .map(|a| a.as_ref())
+        self.adapter_for_path(path).or_else(|| {
+            self.adapters
+                .iter()
+                .find(|a| {
+                    a.pattern_extensions()
+                        .iter()
+                        .any(|ext| path.ends_with(&format!(".{ext}")))
+                })
+                .map(|a| a.as_ref())
+        })
     }
 
     /// Extensions that are pattern-eligible but never indexed. These files are
@@ -512,8 +561,7 @@ pub fn any_language_is_test_path(path: &str) -> bool {
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     PATH_REGISTRY
         .get_or_init(default_registry)
-        .adapter_for_path(path)
-        .map(|a| a.language_id())
+        .language_for_path(path)
 }
 
 pub fn default_registry() -> LanguageRegistry {
@@ -785,5 +833,74 @@ mod tests {
         assert_eq!(mults.get("javascript"), Some(&1.5));
         assert_eq!(mults.get("typescript"), Some(&1.5));
         assert_eq!(mults.len(), 7);
+    }
+
+    fn langs(ls: &[&str]) -> Vec<String> {
+        ls.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn shared_extensions_route_to_first_declared_candidate() {
+        // The sutra/525 table: `.h → [cpp, c]`, `.c → [c, cpp]`.
+        for (declared, h, c) in [
+            (&["c"][..], "c", "c"),
+            (&["cpp"][..], "cpp", "cpp"),
+            (&["c", "cpp"][..], "cpp", "c"),
+            (&["cpp", "c"][..], "cpp", "c"),
+            (&["CPP"][..], "cpp", "cpp"),
+        ] {
+            let r = LanguageRegistry::for_languages(&langs(declared));
+            assert_eq!(r.language_for_path("x/a.h"), Some(h), "{declared:?} .h");
+            assert_eq!(r.language_for_path("x/a.c"), Some(c), "{declared:?} .c");
+            assert_eq!(r.language_for_path("x/a.cc"), Some("cpp"));
+            assert_eq!(r.language_for_path("x/a.rs"), Some("rust"));
+        }
+        // No candidate declared: the claiming adapter keeps the extension.
+        let rust_only = LanguageRegistry::for_languages(&langs(&["rust"]));
+        assert_eq!(rust_only.language_for_path("a.h"), Some("c"));
+        // Without workspace context nothing moves.
+        assert_eq!(default_registry().language_for_path("a.h"), Some("c"));
+    }
+
+    #[test]
+    fn walk_extensions_follow_routing() {
+        let cpp = LanguageRegistry::for_languages(&langs(&["cpp"]));
+        let exts = cpp.extensions_for_languages(&langs(&["cpp"]));
+        assert!(exts.contains(&"h") && exts.contains(&"c") && exts.contains(&"cc"));
+
+        let c = LanguageRegistry::for_languages(&langs(&["c"]));
+        let mut c_exts = c.extensions_for_languages(&langs(&["c"]));
+        c_exts.sort_unstable();
+        assert_eq!(c_exts, vec!["c", "h"]);
+
+        // The default registry walks a cpp-only workspace without `.h`, as
+        // before routing existed; only a scoped registry adds it.
+        let d = default_registry();
+        assert!(!d.extensions_for_languages(&langs(&["cpp"])).contains(&"h"));
+        let mut d_c = d.extensions_for_languages(&langs(&["c"]));
+        d_c.sort_unstable();
+        assert_eq!(d_c, vec!["c", "h"]);
+    }
+
+    #[test]
+    fn scoped_registry_keeps_every_adapter() {
+        // Stored rows and rules look adapters up by language; scoping must not
+        // drop the C adapter from a cpp-only workspace, nor change multipliers.
+        let r = LanguageRegistry::for_languages(&langs(&["cpp"]));
+        assert!(r.adapter_for_language("c").is_some());
+        assert_eq!(
+            r.boundary_multipliers(),
+            default_registry().boundary_multipliers()
+        );
+    }
+
+    #[test]
+    fn pattern_path_follows_routing_and_still_reaches_stubs() {
+        let mixed = LanguageRegistry::for_languages(&langs(&["c", "cpp"]));
+        let lang = |p: &str| mixed.adapter_for_pattern_path(p).map(|a| a.language_id());
+        assert_eq!(lang("include/db.h"), Some("cpp"));
+        assert_eq!(lang("src/util.c"), Some("c"));
+        assert_eq!(lang("stubs/api.pyi"), Some("python"));
+        assert_eq!(lang("README.md"), None);
     }
 }

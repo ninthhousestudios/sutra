@@ -3,6 +3,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::db::Db;
+use crate::parser::adapter::LanguageRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
@@ -129,16 +130,19 @@ fn file_matches_fingerprint(full: &Path, fp: &crate::db::FileFingerprint) -> boo
 
 /// Compute drift by walking the workspace with the same walker/ignore rules the
 /// parse pipeline uses (so newly created source files are visible) and comparing
-/// each source file to its stored fingerprint. `allowed_extensions` scopes the
-/// walk to indexable files, so a docs-only change never registers as drift.
+/// each source file to its stored fingerprint. The walk is scoped to the
+/// extensions `registry` routes to `languages`, so a docs-only change never
+/// registers as drift.
 pub fn probe_drift(
     workspace_root: &Path,
     stored: &[crate::db::FileFingerprint],
-    allowed_extensions: &[&str],
+    registry: &LanguageRegistry,
+    languages: &[String],
 ) -> WorkspaceDrift {
+    let allowed_extensions = registry.extensions_for_languages(languages);
     let (walked, walk_complete) =
-        crate::pipeline::walk_source_files_checked(workspace_root, allowed_extensions);
-    classify_drift(workspace_root, stored, &walked, walk_complete)
+        crate::pipeline::walk_source_files_checked(workspace_root, &allowed_extensions);
+    classify_drift(workspace_root, stored, &walked, walk_complete, registry)
 }
 
 /// Classify each walked path against the stored baseline into changed / added /
@@ -148,11 +152,17 @@ pub fn probe_drift(
 /// difference is *missing observations*, not deletions — emitting it would
 /// cascade-delete live files (sutra/379). `changed`/`added` are safe from a
 /// partial walk: they only trigger reparse, never deletion.
+///
+/// A file whose stored language differs from the one `registry` now routes it
+/// to is `changed` regardless of its bytes: otherwise adding cpp to a C
+/// workspace would leave its `.h` files on the C grammar until each one is
+/// edited (sutra/532).
 fn classify_drift(
     workspace_root: &Path,
     stored: &[crate::db::FileFingerprint],
     walked: &[std::path::PathBuf],
     walk_complete: bool,
+    registry: &LanguageRegistry,
 ) -> WorkspaceDrift {
     use std::collections::HashMap;
 
@@ -170,7 +180,14 @@ fn classify_drift(
             .to_string();
         match index.remove(rel.as_str()) {
             None => drift.added.push(rel),
-            Some(fp) if !file_matches_fingerprint(full, fp) => drift.changed.push(rel),
+            Some(fp)
+                if registry
+                    .adapter_for_path(full)
+                    .is_some_and(|a| a.language_id() != fp.language)
+                    || !file_matches_fingerprint(full, fp) =>
+            {
+                drift.changed.push(rel)
+            }
             Some(_) => {} // clean
         }
     }
@@ -199,9 +216,8 @@ pub fn workspace_drift(
     let Ok(stored) = db.all_file_fingerprints() else {
         return (Some(ts), None);
     };
-    let registry = crate::parser::adapter::default_registry();
-    let allowed_extensions = registry.extensions_for_languages(languages);
-    let drift = probe_drift(workspace_root, &stored, &allowed_extensions);
+    let registry = LanguageRegistry::for_languages(languages);
+    let drift = probe_drift(workspace_root, &stored, &registry, languages);
     (Some(ts), Some(drift))
 }
 
@@ -306,8 +322,13 @@ mod tests {
     }
 
     use crate::db::FileFingerprint;
+    use crate::parser::adapter::default_registry;
 
     const RS: &[&str] = &["rs"];
+
+    fn rust() -> Vec<String> {
+        vec!["rust".to_string()]
+    }
 
     /// Fingerprint a file exactly as a parse would: size, mtime, and blake3 of
     /// its bytes captured from what is currently on disk.
@@ -326,6 +347,7 @@ mod tests {
             size_bytes: Some(meta.len() as i64),
             mtime_ns: Some(mtime_ns),
             content_hash: blake3::hash(&bytes).to_hex().to_string(),
+            language: "rust".to_string(),
         }
     }
 
@@ -334,7 +356,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("lib.rs"), "fn hello() {}").unwrap();
         let stored = vec![fingerprint_of(dir.path(), "lib.rs")];
-        assert!(probe_drift(dir.path(), &stored, RS).is_empty());
+        assert!(probe_drift(dir.path(), &stored, &default_registry(), &rust()).is_empty());
     }
 
     #[test]
@@ -346,7 +368,7 @@ mod tests {
         // Edit and probe in the same instant — the old grace window would have
         // reported this clean; content-based staleness must catch it now.
         fs::write(&file, "fn hello() { changed }").unwrap();
-        let drift = probe_drift(dir.path(), &stored, RS);
+        let drift = probe_drift(dir.path(), &stored, &default_registry(), &rust());
         assert_eq!(drift.changed, vec!["lib.rs".to_string()]);
         assert!(drift.added.is_empty() && drift.removed.is_empty());
     }
@@ -358,7 +380,7 @@ mod tests {
         let stored = vec![fingerprint_of(dir.path(), "lib.rs")];
         // A brand-new source file with no indexed row (no commit needed).
         fs::write(dir.path().join("new.rs"), "fn other() {}").unwrap();
-        let drift = probe_drift(dir.path(), &stored, RS);
+        let drift = probe_drift(dir.path(), &stored, &default_registry(), &rust());
         assert_eq!(drift.added, vec!["new.rs".to_string()]);
         assert!(drift.changed.is_empty() && drift.removed.is_empty());
     }
@@ -373,7 +395,7 @@ mod tests {
         // do not. The (size, mtime) fast path misses, the hash confirm rescues.
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&file, "fn hello() {}").unwrap();
-        assert!(probe_drift(dir.path(), &stored, RS).is_empty());
+        assert!(probe_drift(dir.path(), &stored, &default_registry(), &rust()).is_empty());
     }
 
     #[test]
@@ -386,7 +408,7 @@ mod tests {
         // walk never sees them and they produce no drift.
         fs::write(dir.path().join("README.md"), "# changed").unwrap();
         fs::write(dir.path().join("NOTES.md"), "new").unwrap();
-        assert!(probe_drift(dir.path(), &stored, RS).is_empty());
+        assert!(probe_drift(dir.path(), &stored, &default_registry(), &rust()).is_empty());
     }
 
     #[test]
@@ -398,8 +420,9 @@ mod tests {
             size_bytes: Some(10),
             mtime_ns: Some(1),
             content_hash: "deadbeef".to_string(),
+            language: "rust".to_string(),
         }];
-        let drift = probe_drift(dir.path(), &stored, RS);
+        let drift = probe_drift(dir.path(), &stored, &default_registry(), &rust());
         assert_eq!(drift.removed, vec!["gone.rs".to_string()]);
         assert!(drift.changed.is_empty() && drift.added.is_empty());
     }
@@ -415,8 +438,15 @@ mod tests {
             size_bytes: Some(10),
             mtime_ns: Some(1),
             content_hash: "deadbeef".to_string(),
+            language: "rust".to_string(),
         }];
-        let drift = classify_drift(Path::new("/nonexistent"), &stored, &[], false);
+        let drift = classify_drift(
+            Path::new("/nonexistent"),
+            &stored,
+            &[],
+            false,
+            &default_registry(),
+        );
         assert!(
             drift.removed.is_empty(),
             "an incomplete walk must not classify indexed files as removed"
@@ -434,8 +464,15 @@ mod tests {
             size_bytes: Some(10),
             mtime_ns: Some(1),
             content_hash: "deadbeef".to_string(),
+            language: "rust".to_string(),
         }];
-        let drift = classify_drift(Path::new("/nonexistent"), &stored, &[], true);
+        let drift = classify_drift(
+            Path::new("/nonexistent"),
+            &stored,
+            &[],
+            true,
+            &default_registry(),
+        );
         assert_eq!(drift.removed, vec!["gone.rs".to_string()]);
         assert!(drift.changed.is_empty() && drift.added.is_empty());
     }
@@ -458,7 +495,7 @@ mod tests {
         // its contents.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
         let inducible = fs::read_dir(&sub).is_err();
-        let drift = probe_drift(dir.path(), &stored, RS);
+        let drift = probe_drift(dir.path(), &stored, &default_registry(), &rust());
         // Restore perms so tempdir cleanup can recurse in.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -486,11 +523,11 @@ mod tests {
             })
             .collect();
         // Warm the page cache, then take the best of several runs.
-        let _ = probe_drift(root, &stored, RS);
+        let _ = probe_drift(root, &stored, &default_registry(), &rust());
         let mut best = std::time::Duration::MAX;
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            let drift = probe_drift(root, &stored, RS);
+            let drift = probe_drift(root, &stored, &default_registry(), &rust());
             best = best.min(t.elapsed());
             assert!(drift.is_empty(), "self should be clean: {drift:?}");
         }
@@ -514,7 +551,8 @@ mod tests {
             size_bytes: None,
             mtime_ns: None,
             content_hash: blake3::hash(&bytes).to_hex().to_string(),
+            language: "rust".to_string(),
         }];
-        assert!(probe_drift(dir.path(), &stored, RS).is_empty());
+        assert!(probe_drift(dir.path(), &stored, &default_registry(), &rust()).is_empty());
     }
 }

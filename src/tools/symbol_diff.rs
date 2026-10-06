@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::git::{self, DiffFileEntry};
-use crate::parser::adapter::language_for_path;
+use crate::parser::adapter::LanguageRegistry;
 use crate::parser::{
     self, ExtractedRef, ExtractedSymbol, ParseResult, RefContextKind, SymbolKind, flatten_symbols,
 };
@@ -727,13 +727,17 @@ fn collapse_unmatched(
 
 pub fn diff_file(
     workspace_root: &Path,
+    registry: &LanguageRegistry,
     path: &str,
     old_path: Option<&str>,
     base: &str,
     head: &str,
 ) -> Result<Vec<SymbolChange>> {
     let old_file = old_path.unwrap_or(path);
-    let language = match language_for_path(path).or_else(|| language_for_path(old_file)) {
+    let language = match registry
+        .language_for_path(path)
+        .or_else(|| registry.language_for_path(old_file))
+    {
         Some(l) => l,
         None => return Ok(Vec::new()),
     };
@@ -810,6 +814,7 @@ pub struct DiffFilesResult {
 /// struct, enum or class the diff added or deleted are folded into it.
 pub fn diff_files(
     workspace_root: &Path,
+    registry: &LanguageRegistry,
     entries: &[DiffFileEntry],
     base: &str,
     head: Option<&str>,
@@ -823,7 +828,10 @@ pub fn diff_files(
         let old_file = entry.base_path();
         let new_file = &entry.path;
 
-        let language = match language_for_path(new_file).or_else(|| language_for_path(old_file)) {
+        let language = match registry
+            .language_for_path(new_file)
+            .or_else(|| registry.language_for_path(old_file))
+        {
             Some(l) => l,
             None => continue,
         };
@@ -936,6 +944,7 @@ fn fold_fields(changes: &mut Vec<SymbolChange>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::adapter::language_for_path;
     use crate::parser::{ExtractedSymbol, ParseResult, SymbolKind};
 
     fn make_sym(
@@ -1385,39 +1394,39 @@ mod tests {
 
     #[test]
     fn test_language_for_path_rust() {
-        assert_eq!(super::language_for_path("src/main.rs"), Some("rust"));
+        assert_eq!(language_for_path("src/main.rs"), Some("rust"));
     }
 
     #[test]
     fn test_language_for_path_dart() {
-        assert_eq!(super::language_for_path("lib/widget.dart"), Some("dart"));
+        assert_eq!(language_for_path("lib/widget.dart"), Some("dart"));
     }
 
     #[test]
     fn test_language_for_path_c() {
-        assert_eq!(super::language_for_path("src/parser.c"), Some("c"));
-        assert_eq!(super::language_for_path("include/parser.h"), Some("c"));
+        assert_eq!(language_for_path("src/parser.c"), Some("c"));
+        assert_eq!(language_for_path("include/parser.h"), Some("c"));
     }
 
     #[test]
     fn test_language_for_path_python() {
-        assert_eq!(super::language_for_path("scripts/build.py"), Some("python"));
+        assert_eq!(language_for_path("scripts/build.py"), Some("python"));
     }
 
     #[test]
     fn test_language_for_path_js_ts() {
         // sutra/526: JS/TS were missing from the old literal table, so
         // diff_file silently returned no changes for them.
-        assert_eq!(super::language_for_path("web/index.js"), Some("javascript"));
-        assert_eq!(super::language_for_path("web/App.jsx"), Some("javascript"));
-        assert_eq!(super::language_for_path("web/index.ts"), Some("typescript"));
-        assert_eq!(super::language_for_path("web/App.tsx"), Some("typescript"));
+        assert_eq!(language_for_path("web/index.js"), Some("javascript"));
+        assert_eq!(language_for_path("web/App.jsx"), Some("javascript"));
+        assert_eq!(language_for_path("web/index.ts"), Some("typescript"));
+        assert_eq!(language_for_path("web/App.tsx"), Some("typescript"));
     }
 
     #[test]
     fn test_language_for_path_unknown() {
-        assert_eq!(super::language_for_path("readme.md"), None);
-        assert_eq!(super::language_for_path("no_extension"), None);
+        assert_eq!(language_for_path("readme.md"), None);
+        assert_eq!(language_for_path("no_extension"), None);
     }
 
     fn classify_rust(old: &str, new: &str, containers: ContainerScope) -> ClassifyResult {
