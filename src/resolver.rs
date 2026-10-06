@@ -741,7 +741,10 @@ fn cpp_scopes(file_symbols: &[ExtractedSymbol], line: usize) -> Vec<&str> {
         Some(s) if matches!(s.kind, SymbolKind::Struct | SymbolKind::Module) => {
             s.qualified_name.as_str()
         }
-        Some(s) => scope_of(&s.qualified_name, &s.short_name).unwrap_or_default(),
+        // The C++ parser qualifies every function by its scope (an explicit
+        // specialization's arguments go to `language_attrs`, not its name),
+        // so no scope means the global namespace.
+        Some(s) => scope_of(&s.qualified_name, &s.short_name).unwrap_or(""),
         None => "",
     };
     let mut scopes = vec![scope];

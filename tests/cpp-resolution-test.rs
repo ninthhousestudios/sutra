@@ -33,6 +33,8 @@ namespace geo {
 namespace detail {
 int clamp(int v) { return v < 0 ? 0 : v; }
 int twice(int v) { return clamp(v) * 2; }
+template <typename T> int conv(T v);
+template <> int conv<int>(int v) { return clamp(v) + 1; }
 }
 int clamp(int v) { return detail::clamp(v); }
 Shape::Shape(int n) : sides_(n) {}
@@ -209,6 +211,14 @@ const QUALIFIED: &[Probe] = &[
 ];
 
 const ENCLOSING_SCOPES: &[Probe] = &[
+    // An explicit specialization's body sees its namespace.
+    (
+        SHAPE,
+        SHAPE_CPP,
+        "return clamp(v) + 1",
+        "clamp",
+        Some(("geo::detail::clamp", SHAPE)),
+    ),
     // Inside geo::detail, `clamp` is geo::detail::clamp, not geo::clamp.
     (
         SHAPE,
