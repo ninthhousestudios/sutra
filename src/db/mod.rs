@@ -2247,14 +2247,14 @@ impl Db {
         Ok(rows?)
     }
 
-    /// Return all unresolved C imports.
-    pub fn unresolved_c_imports(&self) -> Result<Vec<(i64, i64, String)>> {
+    /// Return all unresolved `#include` imports from C and C++ files.
+    pub fn unresolved_include_imports(&self) -> Result<Vec<(i64, i64, String)>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT i.id, i.file_id, i.imported_path FROM imports i
              JOIN files f ON f.id = i.file_id
              WHERE i.resolved_file_id IS NULL
-             AND f.language = 'c'",
+             AND f.language IN ('c', 'cpp')",
         )?;
         let rows: rusqlite::Result<Vec<(i64, i64, String)>> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?

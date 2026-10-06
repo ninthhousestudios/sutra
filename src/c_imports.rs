@@ -21,7 +21,7 @@ impl CompileCommands {
 }
 
 pub fn resolve_c_imports(db: &Db, workspace_root: &Path) -> Result<usize> {
-    let unresolved = db.unresolved_c_imports()?;
+    let unresolved = db.unresolved_include_imports()?;
     if unresolved.is_empty() {
         return Ok(0);
     }
@@ -65,7 +65,7 @@ pub fn resolve_c_imports(db: &Db, workspace_root: &Path) -> Result<usize> {
         debug!(
             total = unresolved.len(),
             resolved = resolved_count,
-            "resolved C import edges"
+            "resolved C/C++ include edges"
         );
     }
     Ok(resolved_count)
@@ -444,6 +444,51 @@ mod tests {
         let cc = parse_compile_commands(ws);
         let dirs = cc.dirs_for("src/main.c");
         assert_eq!(dirs, &["vendor/inc".to_string()]);
+    }
+
+    #[test]
+    fn cpp_translation_units_keep_per_file_dirs() {
+        // Entries are not filtered by extension: .cpp/.cc/.cxx TUs carry their
+        // own -I scoping exactly like .c ones.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+
+        std::fs::write(
+            ws.join("compile_commands.json"),
+            serde_json::json!([
+                {
+                    "directory": ws.to_str().unwrap(),
+                    "file": "src/engine.cpp",
+                    "arguments": ["clang++", "-std=c++20", "-Iinclude", "-c", "src/engine.cpp"]
+                },
+                {
+                    "directory": ws.to_str().unwrap(),
+                    "file": "src/net.cc",
+                    "command": "g++ -Ithird_party/asio -c src/net.cc"
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let cc = parse_compile_commands(ws);
+        assert_eq!(cc.dirs_for("src/engine.cpp"), &["include".to_string()]);
+        assert_eq!(cc.dirs_for("src/net.cc"), &["third_party/asio".to_string()]);
+
+        let mut id_to_path = HashMap::new();
+        id_to_path.insert(1_i64, "src/engine.cpp");
+        let mut path_to_id = HashMap::new();
+        path_to_id.insert("include/engine/core.hpp", 2_i64);
+
+        let result = resolve_quoted_include(
+            "engine/core.hpp",
+            1,
+            &id_to_path,
+            &path_to_id,
+            ws,
+            cc.dirs_for("src/engine.cpp"),
+        );
+        assert_eq!(result, Some(2));
     }
 
     #[test]

@@ -1006,7 +1006,7 @@ fn resolve_references(db: &Db, workspace_root: &Path) -> Result<(i64, i64, i64)>
 
     let c_resolved = crate::c_imports::resolve_c_imports(db, workspace_root)?;
     if c_resolved > 0 {
-        info!(count = c_resolved, "resolved C import edges");
+        info!(count = c_resolved, "resolved C/C++ include edges");
     }
 
     let python_resolved = crate::python_imports::resolve_python_imports(db, workspace_root)?;
