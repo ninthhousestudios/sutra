@@ -231,6 +231,9 @@ pub struct ResolvedRef {
     /// True when resolution was skipped (Import context).
     pub skipped: bool,
     pub resolution_method: Option<ResolutionMethod>,
+    /// The rest of the bound C++ function's overload set, one ref row each,
+    /// so a call links to every overload of the name (sutra/543).
+    pub overloads: Vec<i64>,
 }
 
 /// Maps parent_symbol_id → list of (member_short_name, member_symbol_id).
@@ -406,7 +409,47 @@ pub fn resolve_refs(
     lang: &str,
 ) -> Vec<ResolvedRef> {
     refs.iter()
-        .map(|r| resolve_single(r, file_symbols, index, file_imports, file_id, lang))
+        .map(|r| {
+            let mut rr = resolve_single(r, file_symbols, index, file_imports, file_id, lang);
+            if lang == "cpp" {
+                rr.overloads = overload_siblings(&rr, index, file_id);
+            }
+            rr
+        })
+        .collect()
+}
+
+/// The other overloads of the C++ function or method `rr` bound: symbols
+/// sharing its qualified name and kind (sutra/525's policy, built in
+/// sutra/543). A call to `foo` links to every overload, which over-reports
+/// callers but never misses one. Definitions stay with definitions, as
+/// [`prefer_definition`] has it: a bound definition brings its sibling
+/// definitions, not their header declarations. An internal-linkage function
+/// in another file is not callable from here. A name-only binding is a guess,
+/// so it stays a single row.
+fn overload_siblings(rr: &ResolvedRef, index: &SymbolIndex<'_>, file_id: i64) -> Vec<i64> {
+    let Some(id) = rr.target_symbol_id else {
+        return Vec::new();
+    };
+    if rr.resolution_method == Some(ResolutionMethod::NameOnly) {
+        return Vec::new();
+    }
+    let Some(bound) = index.short(&rr.original.name).iter().find(|s| s.id == id) else {
+        return Vec::new();
+    };
+    if !matches!(bound.kind.as_str(), "function" | "method") {
+        return Vec::new();
+    }
+    index
+        .qualified(&bound.qualified_name)
+        .iter()
+        .filter(|s| {
+            s.id != id
+                && s.kind == bound.kind
+                && s.declaration_only == bound.declaration_only
+                && !(s.internal_linkage && s.file_id != file_id)
+        })
+        .map(|s| s.id)
         .collect()
 }
 
@@ -464,6 +507,7 @@ fn resolve_single(
             unresolved_name: Some(r.name.clone()),
             skipped: true,
             resolution_method: None,
+            overloads: Vec::new(),
         };
     }
 
@@ -564,6 +608,7 @@ fn resolve_single(
                 unresolved_name: Some(name.clone()),
                 skipped: false,
                 resolution_method: Some(ResolutionMethod::LocalBinding),
+                overloads: Vec::new(),
             };
         }
 
@@ -844,6 +889,7 @@ fn unresolved(r: &ExtractedRef) -> ResolvedRef {
         unresolved_name: Some(r.name.clone()),
         skipped: false,
         resolution_method: None,
+        overloads: Vec::new(),
     }
 }
 
@@ -1143,6 +1189,7 @@ fn resolved(r: &ExtractedRef, id: i64, method: ResolutionMethod) -> ResolvedRef 
         unresolved_name: None,
         skipped: false,
         resolution_method: Some(method),
+        overloads: Vec::new(),
     }
 }
 

@@ -307,6 +307,10 @@ pub struct SymbolEntry {
     /// A bodiless C++ declaration (`language_attrs.declaration_only`). The
     /// resolver prefers the definition of the same name as a target (sutra/525).
     pub declaration_only: bool,
+    /// A free function with internal linkage: C++ `static` or in an anonymous
+    /// namespace (a `private` function). Callable only from its own file, so a
+    /// call elsewhere never links to it as an overload (sutra/543).
+    pub internal_linkage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1667,7 +1671,8 @@ impl Db {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.qualified_name, s.short_name, s.kind, s.parent_symbol_id, s.file_id,
-                    COALESCE(json_extract(s.language_attrs, '$.declaration_only'), 0)
+                    COALESCE(json_extract(s.language_attrs, '$.declaration_only'), 0),
+                    s.kind = 'function' AND s.visibility IS 'private'
              FROM symbols s JOIN files f ON f.id = s.file_id
              ORDER BY f.path, s.id",
         )?;
@@ -1681,6 +1686,7 @@ impl Db {
                     parent_symbol_id: row.get(4)?,
                     file_id: row.get(5)?,
                     declaration_only: row.get(6)?,
+                    internal_linkage: row.get(7)?,
                 })
             })?
             .collect();

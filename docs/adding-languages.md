@@ -403,12 +403,31 @@ Overloads share a `qualified_name` and differ by signature. The symbols table
 has no uniqueness constraint that blocks this, and `sutra_symbol` returns
 every overload.
 
-The resolver does no overload resolution. The intended policy is that a call
-to `foo` links to **every** overload of `foo`: that over-reports callers but
-never misses one, while linking none would make `sutra_refs` and
-`sutra_impact` silently wrong for overloaded APIs. **Not built yet:** a
-resolved ref carries one target, so today a call links to the first overload
-(definitions before declarations, then the referring file's).
+The resolver does no overload resolution. A call to `foo` links to **every**
+overload of `foo`: that over-reports callers but never misses one, while
+linking none would make `sutra_refs` and `sutra_impact` silently wrong for
+overloaded APIs (sutra/543).
+
+How it is stored: the resolver binds one overload as before (definitions
+before declarations, then the referring file's), and `overload_siblings` adds
+the rest of the set: same `qualified_name` and kind, and definitions only
+when it bound a definition. The pipeline writes **one ref row per target**,
+so every reader keyed on `target_symbol_id` is correct unchanged. Exclusions:
+a name-only binding stays one row, and a `static` / anonymous-namespace
+function in another file is never an overload, since it is not callable from
+there.
+
+Invariants the rows rely on:
+
+- `refs` rows are one per *site* `(line, col, context_kind)` except for these
+  overload rows. Resolution counters count sites, not rows.
+- On the incremental path an edit unbinds only the rows that point into the
+  edited file. `resolve_file_refs` therefore resolves each site once and
+  drops the carried rows at that site. Otherwise the untouched overloads'
+  rows would be duplicated.
+- Known miss: an overload that is only *declared* in the workspace, while a
+  sibling is defined, does not get a row (`SymbolEntry` has no signature to
+  pair declarations with definitions).
 
 ### Resolution
 

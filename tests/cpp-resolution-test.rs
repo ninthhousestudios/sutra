@@ -78,18 +78,23 @@ fn config(db_dir: &Path) -> Config {
 
 struct Fixture {
     _root: tempfile::TempDir,
-    _db_dir: tempfile::TempDir,
+    db_dir: tempfile::TempDir,
+    ws: WorkspaceEntry,
     db: Db,
 }
 
 impl Fixture {
     fn parse() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        for (path, body) in [
+        Self::parse_files(&[
             ("src/geo/shape.hpp", SHAPE_HPP),
             ("src/geo/shape.cpp", SHAPE_CPP),
             ("src/main.cpp", MAIN_CPP),
-        ] {
+        ])
+    }
+
+    fn parse_files(files: &[(&str, &str)]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for (path, body) in files {
             let full = root.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, body).unwrap();
@@ -113,9 +118,62 @@ impl Fixture {
         .unwrap();
         Self {
             _root: root,
-            _db_dir: db_dir,
+            db_dir,
+            ws,
             db,
         }
+    }
+
+    /// Rewrite `path` and run the query-path incremental refresh over the drift.
+    fn edit_and_refresh(&self, path: &str, body: &str) {
+        std::fs::write(self.ws.root.join(path), body).unwrap();
+        let (_, drift) =
+            sutra::freshness::workspace_drift(&self.db, &self.ws.root, &self.ws.languages);
+        let drift = drift.expect("baseline must exist for an incremental refresh");
+        let registry = LanguageRegistry::for_languages(&self.ws.languages);
+        pipeline::parse_incremental(
+            &self.ws,
+            &self.db,
+            &config(self.db_dir.path()),
+            &registry,
+            &drift,
+        )
+        .unwrap();
+    }
+
+    /// Every target of the refs to `name` on the first line of `path`
+    /// containing `line`, as sorted `(qualified name, file)` pairs.
+    fn targets(&self, path: &str, src: &str, line: &str, name: &str) -> Vec<(String, String)> {
+        let (row, text) = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(line))
+            .unwrap_or_else(|| panic!("no line containing {line:?}"));
+        let col = text[text.find(line).unwrap()..].find(name).unwrap() + text.find(line).unwrap();
+        let file = self.db.file_by_path(path).unwrap().unwrap();
+        let paths: std::collections::HashMap<i64, String> = self
+            .db
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.path.to_string()))
+            .collect();
+        let mut out: Vec<(String, String)> = self
+            .db
+            .find_refs_in_file(file.id)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.line == row as i64 + 1 && r.col == col as i64)
+            .filter_map(|r| {
+                let target = self.db.symbol_by_id(r.target_symbol_id?).unwrap().unwrap();
+                Some((
+                    target.qualified_name.to_string(),
+                    paths[&target.file_id].clone(),
+                ))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// What the ref to `name` on the first line of `path` containing `line`
@@ -369,6 +427,104 @@ fn fixture_resolution_rate() {
         probes.len() - wrong.len(),
         probes.len()
     );
+}
+
+// --- overloads: a call links to every overload (sutra/543) ---------------
+
+const LOG_HPP: &str = r#"#pragma once
+void log(int x);
+void log(const char* s);
+struct S {
+    int at(int i);
+    int at(int i) const;
+};
+"#;
+
+const LOG_CPP: &str = r#"#include "log.hpp"
+void log(int x) {}
+int S::at(int i) { return i; }
+int S::at(int i) const { return i; }
+static int helper(int v) { return v; }
+int use_helper() { return helper(2); }
+"#;
+
+const LOG_TEXT_CPP: &str = r#"#include "log.hpp"
+void log(const char* s) {}
+static int helper(const char* v) { return 0; }
+"#;
+
+const RUN_CPP: &str = r#"#include "log.hpp"
+int run(S& s) {
+    log(1);
+    return s.at(0);
+}
+"#;
+
+const LOG: &str = "src/log.cpp";
+const LOG_TEXT: &str = "src/log_text.cpp";
+const RUN: &str = "src/run.cpp";
+
+fn overload_fixture() -> Fixture {
+    Fixture::parse_files(&[
+        ("src/log.hpp", LOG_HPP),
+        (LOG, LOG_CPP),
+        (LOG_TEXT, LOG_TEXT_CPP),
+        (RUN, RUN_CPP),
+    ])
+}
+
+fn pairs(want: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut v: Vec<_> = want
+        .iter()
+        .map(|&(q, p)| (q.to_string(), p.to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Overloads defined in different files are all targets of the call; their
+/// header declarations are not (definitions win, sutra/525).
+#[test]
+fn call_links_every_overload_definition() {
+    let fx = overload_fixture();
+    assert_eq!(
+        fx.targets(RUN, RUN_CPP, "log(1)", "log"),
+        pairs(&[("log", LOG), ("log", LOG_TEXT)])
+    );
+    assert_eq!(
+        fx.targets(RUN, RUN_CPP, "s.at(0)", "at"),
+        pairs(&[("S::at", LOG), ("S::at", LOG)])
+    );
+}
+
+/// A `static` function in another file is not callable here, so a same-named
+/// one there is no overload of the local one.
+#[test]
+fn internal_linkage_function_elsewhere_is_no_overload() {
+    let fx = overload_fixture();
+    assert_eq!(
+        fx.targets(LOG, LOG_CPP, "return helper(2)", "helper"),
+        pairs(&[("helper", LOG)])
+    );
+}
+
+/// Editing the file holding one overload unbinds only its row; the refresh
+/// re-resolves the site once and must not leave the other overload's row
+/// duplicated beside the fresh ones.
+#[test]
+fn incremental_edit_does_not_duplicate_overload_rows() {
+    let fx = overload_fixture();
+    let want = pairs(&[("log", LOG), ("log", LOG_TEXT)]);
+    fx.edit_and_refresh(
+        LOG_TEXT,
+        "#include \"log.hpp\"\nvoid log(const char* s) { /* edited */ }\n",
+    );
+    assert_eq!(fx.targets(RUN, RUN_CPP, "log(1)", "log"), want);
+    fx.edit_and_refresh(
+        LOG,
+        &LOG_CPP.replace("void log(int x) {}", "void log(int x) { }"),
+    );
+    assert_eq!(fx.targets(RUN, RUN_CPP, "log(1)", "log"), want);
 }
 
 /// Bound-ref rate and resolution-method mix on a real C++ tree:

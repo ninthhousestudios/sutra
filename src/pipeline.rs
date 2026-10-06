@@ -485,9 +485,23 @@ fn resolve_file_refs(
     // freshly extracted with a name, so nothing is carried and behaviour is
     // unchanged; this only fires on the incremental query path when a caller is
     // re-resolved without being re-extracted (sutra/378).
-    let (carried, resolvable): (Vec<&crate::db::RefRow>, Vec<&crate::db::RefRow>) = file_refs
+    let (carried, mut resolvable): (Vec<&crate::db::RefRow>, Vec<&crate::db::RefRow>) = file_refs
         .iter()
         .partition(|r| r.target_symbol_id.is_some() && r.unresolved_name.is_none());
+
+    // A call to an overloaded C++ name is one row per overload (sutra/543).
+    // An edit to a file holding some of them names and unbinds just those
+    // rows; the site is resolved once, which yields every overload again, so
+    // its other rows are neither resolved again nor carried.
+    fn site(r: &crate::db::RefRow) -> (i64, i64, &str) {
+        (r.line, r.col, &r.context_kind)
+    }
+    let mut seen = HashSet::new();
+    resolvable.retain(|r| seen.insert(site(r)));
+    let carried: Vec<&crate::db::RefRow> = carried
+        .into_iter()
+        .filter(|r| !seen.contains(&site(r)))
+        .collect();
 
     let extracted_refs: Vec<parser::ExtractedRef> = resolvable
         .iter()
@@ -532,8 +546,13 @@ fn resolve_file_refs(
 
     let mut ref_rows: Vec<ResolvedRefRow<'_>> = resolved
         .iter()
-        .map(|rr| ResolvedRefRow {
-            target_symbol_id: rr.target_symbol_id,
+        .flat_map(|rr| {
+            let targets =
+                std::iter::once(rr.target_symbol_id).chain(rr.overloads.iter().copied().map(Some));
+            targets.map(move |target| (rr, target))
+        })
+        .map(|(rr, target_symbol_id)| ResolvedRefRow {
+            target_symbol_id,
             unresolved_name: rr.unresolved_name.as_deref(),
             line: rr.original.line as i64,
             col: rr.original.col as i64,
@@ -575,8 +594,13 @@ fn resolve_file_refs(
             resolved_count += 1;
         }
     }
-    // Carried refs kept their existing resolution.
-    resolved_count += carried.len() as i64;
+    // Carried refs kept their existing resolution. Counts are of sites, not
+    // rows: an overloaded call is one resolved ref however many rows it has.
+    resolved_count += carried
+        .iter()
+        .map(|r| site(r))
+        .collect::<HashSet<_>>()
+        .len() as i64;
 
     Ok((resolved_count, unresolved, skipped))
 }
