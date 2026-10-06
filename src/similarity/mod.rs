@@ -249,7 +249,9 @@ fn parse_for_hrr(
     parser
         .set_language(&adapter.grammar())
         .map_err(|e| SutraError::Parse(format!("HRR re-parse grammar: {e}")))?;
-    Ok(parser.parse(&source, None).map(|tree| (source, tree)))
+    Ok(parser
+        .parse(adapter.grammar_source(&source).as_ref(), None)
+        .map(|tree| (source, tree)))
 }
 
 /// The node `sym` spans, unless it is too long to encode.

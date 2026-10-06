@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -70,9 +71,11 @@ impl ParserPool {
             }
         };
 
-        parser.parse(source, None).ok_or_else(|| {
-            SutraError::Parse("tree-sitter parse timed out or returned no tree".into())
-        })
+        parser
+            .parse(adapter.grammar_source(source).as_ref(), None)
+            .ok_or_else(|| {
+                SutraError::Parse("tree-sitter parse timed out or returned no tree".into())
+            })
     }
 
     fn parse_tree(
@@ -174,6 +177,13 @@ pub trait LanguageAdapter: Send + Sync {
         self.extensions()
     }
     fn grammar(&self) -> Language;
+    /// The text handed to the grammar in place of `source`. Must preserve byte
+    /// length and char boundaries: the tree is read against the original
+    /// source, so only bytes no node's text should include may change. Lets an
+    /// adapter hide syntax its grammar misparses (C++ export macros).
+    fn grammar_source<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        Cow::Borrowed(source)
+    }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult>;
     /// Line ranges (1-based, inclusive) covering test-only code — Rust's
     /// `#[cfg(test)]` items and `#[test]` functions. Constraint evaluation
@@ -445,6 +455,9 @@ impl LanguageAdapter for CppAdapter {
     }
     fn grammar(&self) -> Language {
         tree_sitter_cpp::LANGUAGE.into()
+    }
+    fn grammar_source<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        super::cpp::blank_export_macros(source)
     }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult> {
         super::cpp::parse(ctx)

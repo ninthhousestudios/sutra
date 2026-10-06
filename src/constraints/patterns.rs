@@ -274,7 +274,7 @@ pub fn check_forbidden_patterns(
                 continue;
             }
 
-            let tree = match parser.parse(source, None) {
+            let tree = match parser.parse(adapter.grammar_source(source).as_ref(), None) {
                 Some(t) => t,
                 None => continue,
             };

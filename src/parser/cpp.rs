@@ -6,6 +6,8 @@
 //! C definition-name table.
 //! Design decisions: `docs/adding-languages.md` § C++ (sutra/525).
 
+use std::borrow::Cow;
+
 use crate::error::Result;
 use crate::parser::adapter::{ParseContext, node_text, path_has_dir_segment};
 use crate::parser::c::{self, Dialect};
@@ -25,6 +27,122 @@ pub(super) const EXTENSIONS: &[&str] = &[
 
 pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
     c::parse_dialect(ctx, Dialect::Cpp)
+}
+
+/// `source` with export macros in class heads (`class LEVELDB_EXPORT Slice {`,
+/// `class GTEST_API_ [[nodiscard]] Test : Base {`) overwritten by spaces.
+/// tree-sitter-cpp cannot know the macro expands to nothing, so it reads the
+/// whole class as a function returning `class LEVELDB_EXPORT` whose body is
+/// the member list, and the class and every member vanish (sutra/545).
+///
+/// Blanking is length-preserving and ASCII-only, so the tree parsed from the
+/// result has the same byte offsets as the original, which keeps serving node
+/// text. A head qualifies when, after the class key, a run of ALL_CAPS
+/// identifiers and `[[...]]` attributes ends in one more identifier (the name)
+/// followed by `{`, a base clause `:`, or `final`; everything but the name is
+/// a macro. `struct FOO bar;` (a variable of type `struct FOO`) never matches.
+pub(super) fn blank_export_macros(source: &str) -> Cow<'_, str> {
+    let bytes = source.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_ident_start(bytes[i]) || (i > 0 && is_ident_byte(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let end = ident_end(bytes, i);
+        if matches!(&bytes[i..end], b"class" | b"struct" | b"union") {
+            macro_spans_after_class_key(bytes, end, &mut spans);
+        }
+        i = end;
+    }
+    if spans.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = bytes.to_vec();
+    for (start, end) in spans {
+        out[start..end].fill(b' ');
+    }
+    Cow::Owned(String::from_utf8(out).expect("invariant: only ASCII bytes were overwritten"))
+}
+
+/// Push the macro spans of the class head whose key ends at `pos`, if the
+/// head has the `KEY MACRO... Name {|:|final` shape.
+fn macro_spans_after_class_key(bytes: &[u8], mut pos: usize, spans: &mut Vec<(usize, usize)>) {
+    let mut idents: Vec<(usize, usize)> = Vec::new();
+    loop {
+        pos = skip_ws(bytes, pos);
+        if bytes[pos..].starts_with(b"[[") {
+            let Some(close) = find(bytes, pos + 2, b"]]") else {
+                return;
+            };
+            pos = close + 2;
+        } else if pos < bytes.len() && is_ident_start(bytes[pos]) {
+            let end = ident_end(bytes, pos);
+            idents.push((pos, end));
+            pos = end;
+        } else {
+            break;
+        }
+    }
+    // `final` was collected as an identifier; the name is the one before it.
+    if idents
+        .last()
+        .is_some_and(|&(s, e)| &bytes[s..e] == b"final")
+    {
+        idents.pop();
+    }
+    let Some((_name, macros)) = idents.split_last() else {
+        return;
+    };
+    let rest = &bytes[pos..];
+    let opens_body = rest.starts_with(b"{") || (rest.starts_with(b":") && !rest.starts_with(b"::"));
+    if macros.is_empty() || !opens_body || !macros.iter().all(|&(s, e)| is_macro_name(&bytes[s..e]))
+    {
+        return;
+    }
+    // Attributes between macros stay: tree-sitter parses `class [[x]] Name`.
+    spans.extend_from_slice(macros);
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn ident_end(bytes: &[u8], start: usize) -> usize {
+    start
+        + bytes[start..]
+            .iter()
+            .take_while(|&&b| is_ident_byte(b))
+            .count()
+}
+
+fn skip_ws(bytes: &[u8], start: usize) -> usize {
+    start
+        + bytes[start..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count()
+}
+
+fn find(bytes: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    bytes[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| start + p)
+}
+
+/// An ALL_CAPS identifier with at least one letter: `LEVELDB_EXPORT`,
+/// `GTEST_API_`, not `_` or `Slice`.
+fn is_macro_name(ident: &[u8]) -> bool {
+    ident.iter().any(u8::is_ascii_uppercase)
+        && ident
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Whether `path` is C++ test code: gtest's `*_test.cc` / `*_unittest.cc`
@@ -2069,6 +2187,59 @@ int f(int x) {
         assert_eq!(u.kind, SymbolKind::Struct);
         assert_eq!(sym_attrs(u).get("class_key"), Some(&"union".into()));
         assert_eq!(u.children.len(), 2);
+    }
+
+    // --- export macros in class heads (sutra/545) ---
+
+    #[test]
+    fn export_macro_class_extracts_with_members() {
+        let src = "namespace leveldb {\n// A view of bytes.\nclass LEVELDB_EXPORT Slice {\n public:\n  size_t size() const { return n_; }\n private:\n  size_t n_;\n};\n}";
+        let r = parse_cpp(src);
+        let slice = sym(&r, "leveldb::Slice");
+        assert_eq!(slice.kind, SymbolKind::Struct);
+        assert_eq!(slice.start_line, 3);
+        assert_eq!(slice.docstring.as_deref(), Some("A view of bytes."));
+        assert_eq!(sym(&r, "leveldb::Slice::size").kind, SymbolKind::Method);
+        assert_eq!(
+            sym(&r, "leveldb::Slice::n_").visibility.as_deref(),
+            Some("private")
+        );
+    }
+
+    #[test]
+    fn export_macro_heads_with_attribute_base_final() {
+        let r = parse_cpp(concat!(
+            "class GTEST_API_ [[nodiscard]] Test { public: virtual ~Test(); };\n",
+            "struct LEVELDB_EXPORT Options { int a; };\n",
+            "class A_EXPORT B_DEPRECATED Derived : public Test { int b; };\n",
+            "class LEVELDB_EXPORT Leaf final { int c; };\n",
+        ));
+        sym(&r, "Test");
+        sym(&r, "Options::a");
+        sym(&r, "Derived::b");
+        sym(&r, "Leaf::c");
+    }
+
+    #[test]
+    fn blank_export_macros_leaves_non_heads_alone() {
+        for src in [
+            "struct STAT st;",
+            "class LEVELDB_EXPORT Fwd;",
+            "class Foo final : public Bar {};",
+            "class Foo { };",
+            "enum class Color : int { RED };",
+            "struct FOO a::b;",
+            "class MY_CLASS {};",
+        ] {
+            assert!(
+                matches!(blank_export_macros(src), Cow::Borrowed(_)),
+                "rewrote {src:?}"
+            );
+        }
+        assert_eq!(
+            blank_export_macros("class X_API Foo {};"),
+            "class       Foo {};"
+        );
     }
 
     #[test]

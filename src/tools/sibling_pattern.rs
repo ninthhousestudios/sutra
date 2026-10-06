@@ -1037,7 +1037,7 @@ impl Parsers {
             }
         };
         let tree = parser
-            .parse(source, None)
+            .parse(adapter.grammar_source(source).as_ref(), None)
             .ok_or_else(|| SutraError::Parse(format!("{path}: tree-sitter returned no tree")))?;
         let ctx = ParseContext {
             source: source.as_bytes(),

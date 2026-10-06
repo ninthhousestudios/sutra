@@ -190,8 +190,8 @@ pub fn detect_shape_changes(
         }
 
         let (old_tree, new_tree) = match (
-            parser.parse(&old_source, None),
-            parser.parse(&new_source, None),
+            parser.parse(adapter.grammar_source(&old_source).as_ref(), None),
+            parser.parse(adapter.grammar_source(&new_source).as_ref(), None),
         ) {
             (Some(o), Some(n)) => (o, n),
             _ => continue,
