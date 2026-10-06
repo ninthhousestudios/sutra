@@ -2265,7 +2265,8 @@ impl Db {
             "SELECT i.id, i.file_id, i.imported_path FROM imports i
              JOIN files f ON f.id = i.file_id
              WHERE i.resolved_file_id IS NULL
-             AND f.language IN ('c', 'cpp')",
+             AND f.language IN ('c', 'cpp')
+             AND i.kind != 'using'",
         )?;
         let rows: rusqlite::Result<Vec<(i64, i64, String)>> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?

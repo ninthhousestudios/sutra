@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::db::SymbolEntry;
-use crate::parser::cpp::scope_of;
+use crate::parser::cpp::{USING_KIND, scope_of};
 use crate::parser::dart::TYPE_TRACKING_PREFIX;
 use crate::parser::rust::{LOCAL_BINDING_SENTINEL, strip_generic_args};
 use crate::parser::{ExtractedImport, ExtractedRef, ExtractedSymbol, RefContextKind, SymbolKind};
@@ -217,10 +217,121 @@ const RUST_STD_METHODS: &[&str] = &[
     "write_str",
 ];
 
+/// Member function names the standard library gives the types every C++
+/// file uses (containers, iterators, `std::string`/`string_view`, smart
+/// pointers, `optional`, atomics, mutexes and locks, threads, streams), the
+/// C++ counterpart of [`RUST_STD_METHODS`] (sutra/544). Names a user type
+/// mirroring one of these (a `Slice::size()`) bind by name only too: that is
+/// the price of not knowing the receiver's type.
+const CPP_STD_METHODS: &[&str] = &[
+    // containers and iterators
+    "at",
+    "back",
+    "begin",
+    "capacity",
+    "cbegin",
+    "cend",
+    "clear",
+    "contains",
+    "count",
+    "crbegin",
+    "crend",
+    "data",
+    "emplace",
+    "emplace_back",
+    "emplace_front",
+    "emplace_hint",
+    "empty",
+    "end",
+    "equal_range",
+    "erase",
+    "extract",
+    "find",
+    "front",
+    "insert",
+    "insert_or_assign",
+    "lower_bound",
+    "max_size",
+    "merge",
+    "pop",
+    "pop_back",
+    "pop_front",
+    "push",
+    "push_back",
+    "push_front",
+    "rbegin",
+    "rend",
+    "reserve",
+    "resize",
+    "shrink_to_fit",
+    "size",
+    "splice",
+    "swap",
+    "top",
+    "try_emplace",
+    "upper_bound",
+    // string and string_view
+    "append",
+    "assign",
+    "c_str",
+    "compare",
+    "ends_with",
+    "find_first_not_of",
+    "find_first_of",
+    "find_last_not_of",
+    "find_last_of",
+    "length",
+    "remove_prefix",
+    "remove_suffix",
+    "replace",
+    "rfind",
+    "starts_with",
+    "substr",
+    // smart pointers, optional, function
+    "get",
+    "has_value",
+    "release",
+    "reset",
+    "use_count",
+    "value",
+    "value_or",
+    // atomics, mutexes, locks, condition variables, threads, futures
+    "compare_exchange_strong",
+    "compare_exchange_weak",
+    "detach",
+    "exchange",
+    "fetch_add",
+    "fetch_sub",
+    "join",
+    "joinable",
+    "load",
+    "lock",
+    "notify_all",
+    "notify_one",
+    "store",
+    "try_lock",
+    "unlock",
+    "wait",
+    "wait_for",
+    "wait_until",
+    // streams
+    "fail",
+    "flush",
+    "good",
+    "read",
+    "str",
+    "write",
+];
+
 /// Whether a by-name receiver-call binding of `name` in `lang` is only a
-/// name match ([`RUST_STD_METHODS`]). Other languages keep the by-name bind.
+/// name match ([`RUST_STD_METHODS`], [`CPP_STD_METHODS`]). Other languages
+/// keep the by-name bind.
 fn is_std_method_name(lang: &str, name: &str) -> bool {
-    lang == "rust" && RUST_STD_METHODS.contains(&name)
+    match lang {
+        "rust" => RUST_STD_METHODS.contains(&name),
+        "cpp" => CPP_STD_METHODS.contains(&name),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -565,26 +676,45 @@ fn resolve_single(
         let scopes = cpp_scopes(file_symbols, r.line);
         // A C++ path binds only where it leads, like a Rust one. A call that
         // reaches no callable may be `ns::Foo(args)`, which constructs.
+        let is_call = matches!(r.context_kind, RefContextKind::Call);
+        let constructs =
+            |s: &SymbolEntry| KindFilter::Context(&RefContextKind::Construction).accepts(&s.kind);
+        let find_path = |qualifier: &str| {
+            find_cpp_qualified(index, &scopes, qualifier, name, &accepts_entry, file_id).or_else(
+                || {
+                    is_call.then_some(())?;
+                    find_cpp_qualified(index, &scopes, qualifier, name, &constructs, file_id)
+                },
+            )
+        };
         if let Some(qualifier) = r.qualifier.as_deref() {
-            let is_call = matches!(r.context_kind, RefContextKind::Call);
-            let constructs = |s: &SymbolEntry| {
-                KindFilter::Context(&RefContextKind::Construction).accepts(&s.kind)
-            };
-            let target =
-                find_cpp_qualified(index, &scopes, qualifier, name, &accepts_entry, file_id)
-                    .or_else(|| {
-                        is_call.then_some(())?;
-                        find_cpp_qualified(index, &scopes, qualifier, name, &constructs, file_id)
-                    });
-            return match target {
+            return match find_path(qualifier) {
                 Some(s) => resolved(r, s.id, ResolutionMethod::QualifiedPath),
+                None => unresolved(r),
+            };
+        }
+        let bare = r.receiver.is_none() && r.resolved_local_target.is_none();
+        let usings = if bare {
+            cpp_usings(file_symbols, file_imports, r.line)
+        } else {
+            Vec::new()
+        };
+        // `using X::name;` says where the name lives, as a path does, and
+        // hides the same name in enclosing scopes.
+        let mut declared = usings
+            .iter()
+            .filter(|u| u.member == name.as_str())
+            .peekable();
+        if declared.peek().is_some() {
+            return match declared.find_map(|u| find_path(u.qualifier)) {
+                Some(s) => resolved(r, s.id, ResolutionMethod::Import),
                 None => unresolved(r),
             };
         }
         // An unqualified name is looked up in the enclosing scopes outward;
         // `this->m` only in the enclosing class. Any other receiver's type is
-        // unknown, and a name no scope declares may come from a base class or
-        // a `using` directive: both are left to the steps below.
+        // unknown, and a name no scope declares may come from a base class:
+        // that is left to the steps below.
         let searched = match r.receiver.as_deref() {
             _ if r.resolved_local_target.is_some() => &[][..],
             None => &scopes[..],
@@ -596,6 +726,14 @@ fn resolve_single(
             .find_map(|scope| find_cpp_in_scope(index, scope, name, &accepts_entry, file_id))
         {
             return resolved(r, s.id, ResolutionMethod::ScopeChain);
+        }
+        // Then each namespace a `using namespace X;` in effect brings in.
+        if let Some(s) = usings
+            .iter()
+            .filter(|u| u.member == "*")
+            .find_map(|u| find_path(u.qualifier))
+        {
+            return resolved(r, s.id, ResolutionMethod::Import);
         }
     }
 
@@ -773,16 +911,7 @@ fn resolve_single(
 /// of line (`void ns::Foo::bar() {}`), the member's class — then each
 /// enclosing namespace, then the global namespace `""`.
 fn cpp_scopes(file_symbols: &[ExtractedSymbol], line: usize) -> Vec<&str> {
-    let inner = file_symbols
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Module
-            ) && (s.start_line..=s.end_line).contains(&line)
-        })
-        .min_by_key(|s| s.end_line - s.start_line);
-    let mut scope = match inner {
+    let mut scope = match innermost_cpp_scope(file_symbols, line) {
         Some(s) if matches!(s.kind, SymbolKind::Struct | SymbolKind::Module) => {
             s.qualified_name.as_str()
         }
@@ -801,6 +930,57 @@ fn cpp_scopes(file_symbols: &[ExtractedSymbol], line: usize) -> Vec<&str> {
         scopes.push("");
     }
     scopes
+}
+
+/// The innermost function, class or namespace enclosing `line`; `None` at
+/// file scope.
+fn innermost_cpp_scope(file_symbols: &[ExtractedSymbol], line: usize) -> Option<&ExtractedSymbol> {
+    file_symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Module
+            ) && (s.start_line..=s.end_line).contains(&line)
+        })
+        .min_by_key(|s| s.end_line - s.start_line)
+}
+
+/// A C++ `using` in effect: `using X::f;` is qualifier `X`, member `f`;
+/// `using namespace X;` is member `*`. A global path `::f` has qualifier `::`.
+struct CppUsing<'a> {
+    qualifier: &'a str,
+    member: &'a str,
+}
+
+/// The `using`s in effect on `line`, in source order: those written before
+/// it in the function, class or namespace enclosing both, or at file scope.
+/// A namespace reopened later in the file does not see them, nor does a
+/// file that includes this one.
+fn cpp_usings<'a>(
+    file_symbols: &[ExtractedSymbol],
+    file_imports: &'a [ExtractedImport],
+    line: usize,
+) -> Vec<CppUsing<'a>> {
+    file_imports
+        .iter()
+        .filter(|imp| imp.kind == USING_KIND && imp.line <= line)
+        .filter(|imp| {
+            innermost_cpp_scope(file_symbols, imp.line)
+                .is_none_or(|s| (s.start_line..=s.end_line).contains(&line))
+        })
+        .filter_map(|imp| {
+            let (qualifier, member) = imp.raw_path.rsplit_once("::")?;
+            Some(CppUsing {
+                qualifier: if qualifier.is_empty() {
+                    "::"
+                } else {
+                    qualifier
+                },
+                member,
+            })
+        })
+        .collect()
 }
 
 /// The symbol `path` names in C++ `scope`. A declaration and its

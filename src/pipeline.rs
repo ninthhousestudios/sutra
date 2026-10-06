@@ -521,7 +521,12 @@ fn resolve_file_refs(
         .map(|i| parser::ExtractedImport {
             raw_path: i.imported_path.clone(),
             line: i.line as usize,
-            kind: "import",
+            // The resolver tells a C++ `using` from an `#include` by kind.
+            kind: if i.kind == parser::cpp::USING_KIND {
+                parser::cpp::USING_KIND
+            } else {
+                "import"
+            },
             alias: i.alias.clone(),
             is_test: i.is_test,
         })

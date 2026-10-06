@@ -451,14 +451,24 @@ Set in sutra/534 (`resolver.rs`, the `lang == "cpp"` arm of
   still wins. The ref keeps its `Call` context so `sutra_impact` counts it.
 - **Declaration/definition pairs** resolve to the definition. The resolver
   reads `declaration_only` through `SymbolEntry`.
+- **`using`** (sutra/544): the parser records `using namespace X;` and
+  `using enum X;` as imports of `X::*` and `using X::f;` as one of `X::f`,
+  kind `using` (include resolution skips them). One is in effect for a name
+  written after it in the same function, class or namespace block, or
+  anywhere after it at file scope; a reopened namespace or an including file
+  doesn't see it. `using X::f;` binds `f` only through that path, before the
+  scope chain, and leaves it unresolved if the path leads outside the
+  workspace (`using std::max;`). A `using namespace` is searched after the
+  scope chain fails.
+- **Std method names**: a receiver call bound by name alone whose name is in
+  `CPP_STD_METHODS` (`size`, `push_back`, `c_str`, `load`, …) is recorded
+  `NameOnly`, as Rust's list does (sutra/513). A user type with an STL-like
+  API (`Slice::size()`) pays for this too.
 
-Known gaps: `using` directives and declarations aren't recorded by the
-parser, so unqualified names they bring in resolve by name alone. ADL,
-template-dependent names (`T::value`), namespace aliases and typedef'd
-qualifiers aren't modelled. A receiver call to a std method name (`v.size()`)
-binds any workspace method of that name; Rust has a `NameOnly` list for this
-and C++ does not. Classes hidden by export macros (`class GTEST_API_ Foo`)
-aren't extracted, so qualified refs to them stay unresolved.
+Known gaps: ADL, template-dependent names (`T::value`), namespace aliases
+and typedef'd qualifiers aren't modelled. Classes hidden by export macros
+(`class GTEST_API_ Foo`) aren't extracted, so refs to them stay unresolved,
+including through a `using` that names them.
 
 ### Templates
 

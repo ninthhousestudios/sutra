@@ -11,8 +11,8 @@ use crate::parser::adapter::{ParseContext, node_text, path_has_dir_segment};
 use crate::parser::c::{self, Dialect};
 use crate::parser::rust::{LOCAL_BINDING_SENTINEL, strip_generic_args};
 use crate::parser::{
-    ExtractedRef, ExtractedSymbol, ParseResult, RefContextKind, SymbolKind, complexity,
-    structural_hash,
+    ExtractedImport, ExtractedRef, ExtractedSymbol, ParseResult, RefContextKind, SymbolKind,
+    complexity, structural_hash,
 };
 use tree_sitter::{Node, TreeCursor};
 
@@ -1450,14 +1450,57 @@ fn is_construction_type(head: Node, parent: Option<Node>) -> bool {
     }
 }
 
+/// [`ExtractedImport::kind`] of a `using` directive or declaration.
+pub(crate) const USING_KIND: &str = "using";
+
+/// `using namespace X;` and `using enum X;` as an import of `X::*`, and
+/// `using X::f;` as one of `X::f`, the shapes of a Rust glob and item `use`
+/// (sutra/544). The resolver searches them for an unqualified name written
+/// after them inside the same function, class or namespace, or anywhere
+/// after them at file scope. `using A = B;` is an alias, a symbol, not this.
+pub(super) fn collect_usings(node: Node, src: &[u8], out: &mut Vec<ExtractedImport>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "using_declaration" {
+            collect_usings(child, src, out);
+            continue;
+        }
+        let mut inner = child.walk();
+        let mut glob = false;
+        let mut path = None;
+        for part in child.children(&mut inner) {
+            match part.kind() {
+                "namespace" | "enum" => glob = true,
+                "identifier" | "qualified_identifier" => path = Some(part),
+                _ => {}
+            }
+        }
+        let Some(path) = path else { continue };
+        let path = normalize_path(node_text(path, src));
+        out.push(ExtractedImport {
+            raw_path: if glob { format!("{path}::*") } else { path },
+            line: child.start_position().row + 1,
+            kind: USING_KIND,
+            alias: None,
+            is_test: false,
+        });
+    }
+}
+
 /// The path before `name` in `qualified`, template arguments stripped:
 /// `Foo<T>::make` → `Foo`, `T::template m` → `T`. A leading `::` (global
 /// scope) is kept, so `::h()` has qualifier `::` and `::ns::g()` has `::ns`.
 fn qualifier_text(qualified: Node, name: Node, src: &[u8]) -> String {
     let prefix = std::str::from_utf8(&src[qualified.start_byte()..name.start_byte()])
         .expect("invariant: node boundaries fall on char boundaries of UTF-8 source");
-    let global = prefix.trim_start().starts_with("::");
-    let stripped = strip_generic_args(prefix);
+    normalize_path(prefix)
+}
+
+/// A written C++ path with template arguments, `template` keywords and
+/// whitespace dropped, keeping a leading `::`.
+fn normalize_path(path: &str) -> String {
+    let global = path.trim_start().starts_with("::");
+    let stripped = strip_generic_args(path);
     let segments: Vec<&str> = stripped
         .split("::")
         .map(str::trim)
@@ -1657,6 +1700,32 @@ mod tests {
     fn type_use_ref() {
         let r = parse_cpp("typedef int MyInt;\nvoid f(MyInt x) {}");
         assert!(refs_of(&r, RefContextKind::TypeUse).contains(&"MyInt"));
+    }
+
+    #[test]
+    fn usings_are_imports_of_their_path() {
+        let r = parse_cpp(
+            "#include \"a.h\"\nusing namespace std;\nnamespace n {\nusing ::ns :: f;\n}\n\
+             void g() { using namespace a::b; using enum E; }\n\
+             class C : B { using B::B; using V = int; };",
+        );
+        let usings: Vec<(&str, usize)> = r
+            .imports
+            .iter()
+            .filter(|i| i.kind == USING_KIND)
+            .map(|i| (i.raw_path.as_str(), i.line))
+            .collect();
+        assert_eq!(
+            usings,
+            [
+                ("std::*", 2),
+                ("::ns::f", 4),
+                ("a::b::*", 6),
+                ("E::*", 6),
+                ("B::B", 7)
+            ]
+        );
+        assert_eq!(r.imports.iter().filter(|i| i.kind == "import").count(), 1);
     }
 
     #[test]

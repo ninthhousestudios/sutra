@@ -28,7 +28,10 @@ pub(super) fn parse_dialect(ctx: &ParseContext, dialect: Dialect) -> Result<Pars
         Dialect::Cpp => super::cpp::collect_references(root, src),
     };
 
-    let imports = collect_includes(root, src);
+    let mut imports = collect_includes(root, src);
+    if dialect == Dialect::Cpp {
+        super::cpp::collect_usings(root, src, &mut imports);
+    }
 
     Ok(ParseResult {
         file_path: file_path.to_string(),

@@ -435,15 +435,15 @@ const LOG_HPP: &str = r#"#pragma once
 void log(int x);
 void log(const char* s);
 struct S {
-    int at(int i);
-    int at(int i) const;
+    int pick(int i);
+    int pick(int i) const;
 };
 "#;
 
 const LOG_CPP: &str = r#"#include "log.hpp"
 void log(int x) {}
-int S::at(int i) { return i; }
-int S::at(int i) const { return i; }
+int S::pick(int i) { return i; }
+int S::pick(int i) const { return i; }
 static int helper(int v) { return v; }
 int use_helper() { return helper(2); }
 "#;
@@ -456,7 +456,7 @@ static int helper(const char* v) { return 0; }
 const RUN_CPP: &str = r#"#include "log.hpp"
 int run(S& s) {
     log(1);
-    return s.at(0);
+    return s.pick(0);
 }
 "#;
 
@@ -492,8 +492,8 @@ fn call_links_every_overload_definition() {
         pairs(&[("log", LOG), ("log", LOG_TEXT)])
     );
     assert_eq!(
-        fx.targets(RUN, RUN_CPP, "s.at(0)", "at"),
-        pairs(&[("S::at", LOG), ("S::at", LOG)])
+        fx.targets(RUN, RUN_CPP, "s.pick(0)", "pick"),
+        pairs(&[("S::pick", LOG), ("S::pick", LOG)])
     );
 }
 
@@ -525,6 +525,96 @@ fn incremental_edit_does_not_duplicate_overload_rows() {
         &LOG_CPP.replace("void log(int x) {}", "void log(int x) { }"),
     );
     assert_eq!(fx.targets(RUN, RUN_CPP, "log(1)", "log"), want);
+}
+
+// --- using-directives and std method names (sutra/544) ---------------------
+
+const UTIL_HPP: &str = r#"#pragma once
+namespace util {
+int clamp(int v);
+struct Buf { int size() const; int fill(int n); };
+class Box { public: Box(int n); };
+}
+"#;
+
+const UTIL_CPP: &str = r#"#include "util.hpp"
+namespace util {
+int clamp(int v) { return v; }
+int Buf::size() const { return 0; }
+int Buf::fill(int n) { return n; }
+Box::Box(int n) {}
+}
+namespace other { int max(int a, int b) { return a; } }
+namespace inner { int deep() { return 1; } }
+namespace outer { int deep() { return 2; } }
+"#;
+
+const USE_CPP: &str = r#"#include "util.hpp"
+#include <vector>
+using namespace util;
+int a() { return clamp(1); }
+int b() { using std::max; return max(1, 2); }
+int c() { using util::Box; auto x = Box(3); return 0; }
+int d() { using namespace inner; return deep(); }
+int e() { using namespace outer; return deep(); }
+int f(Buf& buf, std::vector<int>& v) { return v.size() + buf.fill(2); }
+"#;
+
+const UTIL: &str = "src/util.cpp";
+const USE: &str = "src/use.cpp";
+
+const USINGS: &[Probe] = &[
+    // A file-scope `using namespace` brings its names into every later scope.
+    (
+        USE,
+        USE_CPP,
+        "return clamp(1)",
+        "clamp",
+        Some(("util::clamp", UTIL)),
+    ),
+    // `using X::f;` says where `f` lives: outside the workspace here, so it
+    // binds nothing rather than the workspace's only `max`.
+    (USE, USE_CPP, "return max(1, 2)", "max", None),
+    // A using-declared class name called constructs the class.
+    (
+        USE,
+        USE_CPP,
+        "auto x = Box(3)",
+        "Box",
+        Some(("util::Box", "src/util.hpp")),
+    ),
+    // A using in a function body ends with the function.
+    (
+        USE,
+        USE_CPP,
+        "inner; return deep()",
+        "deep",
+        Some(("inner::deep", UTIL)),
+    ),
+    (
+        USE,
+        USE_CPP,
+        "outer; return deep()",
+        "deep",
+        Some(("outer::deep", UTIL)),
+    ),
+    // `v.size()` is most likely `std::vector::size`, not the workspace's only
+    // `size`: a name-only binding reads as unresolved.
+    (USE, USE_CPP, "v.size()", "size", None),
+    (
+        USE,
+        USE_CPP,
+        "buf.fill(2)",
+        "fill",
+        Some(("util::Buf::fill", UTIL)),
+    ),
+];
+
+#[test]
+fn usings_and_std_method_names() {
+    let fx = Fixture::parse_files(&[("src/util.hpp", UTIL_HPP), (UTIL, UTIL_CPP), (USE, USE_CPP)]);
+    let wrong = mismatches(&fx, USINGS);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Bound-ref rate and resolution-method mix on a real C++ tree:
