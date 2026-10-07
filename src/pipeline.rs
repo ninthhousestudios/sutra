@@ -229,44 +229,45 @@ fn log_phase_rss(phase: &str) {
     }
 }
 
-/// Build-output directories to skip even when a workspace does not gitignore
-/// them. Hidden dirs (`.git`, `.claude`, …) are already pruned by the walker's
-/// `hidden` filter; these are the non-hidden ones worth hard-skipping.
-pub(crate) const SKIP_DIRS: &[&str] = &[
-    "target",
-    "build",
-    "node_modules",
-    ".git",
-    "dist",
-    "out",
-    "vendor",
-    "__pycache__",
-    ".claude",
-];
+/// Directories skipped at any depth in every workspace: no project names a
+/// source module this, and an un-gitignored one is enormous. Hidden dirs
+/// (`.git`, `.claude`, …) are already pruned by the walker's `hidden` filter.
+const ALWAYS_SKIP_DIRS: &[&str] = &["node_modules", "__pycache__"];
 
-/// True when [`workspace_walker`] would never reach `rel_path`: a hidden
-/// segment or a [`SKIP_DIRS`] directory on the way. For file lists that come
-/// from git rather than the walker.
+/// Conventional build-output names, skipped only when the workspace is not a
+/// git checkout. Inside git, `.gitignore` is the authority: matching these by
+/// name at any depth hid real source such as Hyprland's `src/layout/target/`
+/// (sutra/549).
+const NON_GIT_SKIP_DIRS: &[&str] = &["target", "build", "dist", "out", "vendor"];
+
+/// True when [`workspace_walker`] would never reach `rel_path` in a git
+/// workspace: a hidden segment or an [`ALWAYS_SKIP_DIRS`] directory on the way.
+/// For file lists that come from git rather than the walker.
 pub(crate) fn walker_skips(rel_path: &str) -> bool {
     let mut segments = rel_path.split('/');
     let file = segments.next_back();
     file.is_some_and(|f| f.starts_with('.'))
-        || segments.any(|s| s.starts_with('.') || SKIP_DIRS.contains(&s))
+        || segments.any(|s| s.starts_with('.') || ALWAYS_SKIP_DIRS.contains(&s))
 }
 
 /// A workspace directory walker that respects `.gitignore` (plus `.ignore`,
 /// parent gitignores, `.git/info/exclude`, and the global gitignore), skips
-/// hidden entries, and hard-skips build-output dirs in [`SKIP_DIRS`].
+/// hidden entries and [`ALWAYS_SKIP_DIRS`], and — only outside a git checkout,
+/// where no `.gitignore` can be trusted to cover them — [`NON_GIT_SKIP_DIRS`].
 ///
 /// `require_git(false)` makes `.gitignore` files apply even when the workspace
 /// is not itself a git checkout, so "respect .gitignore" holds regardless of
 /// whether `.git` is present. Symlinks are not followed (git/ripgrep default).
 pub(crate) fn workspace_walker(root: &Path) -> ignore::WalkBuilder {
+    let in_git = crate::guard::find_project_root(root).is_some();
     let mut builder = ignore::WalkBuilder::new(root);
-    builder.require_git(false).filter_entry(|entry| {
-        // Prune known build outputs that a project may not have gitignored.
-        !(entry.file_type().is_some_and(|ft| ft.is_dir())
-            && SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()))
+    builder.require_git(false).filter_entry(move |entry| {
+        if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            return true;
+        }
+        let name = entry.file_name().to_string_lossy();
+        !(ALWAYS_SKIP_DIRS.contains(&name.as_ref())
+            || (!in_git && NON_GIT_SKIP_DIRS.contains(&name.as_ref())))
     });
     builder
 }
@@ -1650,18 +1651,47 @@ mod walk_tests {
         );
     }
 
-    /// `SKIP_DIRS` build outputs stay pruned even when not gitignored.
+    /// Outside git, conventional build outputs stay pruned even when not
+    /// gitignored; `node_modules` is pruned everywhere.
     #[test]
-    fn walk_hard_skips_build_dirs() {
+    fn walk_hard_skips_build_dirs_outside_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert!(
+            crate::guard::find_project_root(root).is_none(),
+            "test premise: tempdir is not inside a git checkout"
+        );
+
+        fs::write(root.join("keep.rs"), "fn keep() {}").expect("keep");
+        for skipped in ["target", "node_modules"] {
+            fs::create_dir(root.join(skipped)).expect("mkdir");
+            fs::write(root.join(skipped).join("gen.rs"), "fn gen() {}").expect("gen");
+        }
+
+        let found = walk_source_files(root, &["rs"]);
+        assert_eq!(found.len(), 1, "only keep.rs, build dirs pruned: {found:?}");
+        assert!(found[0].ends_with("keep.rs"));
+    }
+
+    /// Inside git, `.gitignore` decides: a source dir named `target` that is not
+    /// ignored is walked, an ignored `build/` is not, and `node_modules` is
+    /// still pruned (sutra/549).
+    #[test]
+    fn walk_defers_to_gitignore_inside_git() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
 
-        fs::write(root.join("keep.rs"), "fn keep() {}").expect("keep");
-        fs::create_dir(root.join("target")).expect("mkdir");
-        fs::write(root.join("target").join("gen.rs"), "fn gen() {}").expect("gen");
+        fs::create_dir(root.join(".git")).expect("git marker");
+        fs::write(root.join(".gitignore"), "build/\n").expect("gitignore");
+        for sub in ["src/layout/target", "build", "node_modules"] {
+            fs::create_dir_all(root.join(sub)).expect("mkdir");
+            fs::write(root.join(sub).join("f.rs"), "fn f() {}").expect("write");
+        }
 
-        let found = walk_source_files(root, &["rs"]);
-        assert_eq!(found.len(), 1, "only keep.rs, target/ pruned: {found:?}");
-        assert!(found[0].ends_with("keep.rs"));
+        let found: Vec<String> = walk_source_files(root, &["rs"])
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(found, vec!["src/layout/target/f.rs".to_string()]);
     }
 }
