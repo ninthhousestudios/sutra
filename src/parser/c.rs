@@ -128,14 +128,14 @@ fn line_end(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Whether the line `start..end` ends in a backslash (before any `\r`).
-fn continues(bytes: &[u8], start: usize, end: usize) -> bool {
+pub(super) fn continues(bytes: &[u8], start: usize, end: usize) -> bool {
     let line = bytes[start..end]
         .strip_suffix(b"\r")
         .unwrap_or(&bytes[start..end]);
     line.last() == Some(&b'\\')
 }
 
-fn skip_blanks(bytes: &[u8], mut i: usize, end: usize) -> usize {
+pub(super) fn skip_blanks(bytes: &[u8], mut i: usize, end: usize) -> usize {
     while i < end && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
     }

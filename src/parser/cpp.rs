@@ -358,13 +358,15 @@ fn opens_declarator_tail(bytes: &[u8], end: usize) -> bool {
 /// counting `\\`-continued lines as part of the directive.
 fn in_directive_line(bytes: &[u8], pos: usize) -> bool {
     let mut start = line_start(bytes, pos);
-    while start >= 2 && bytes[..start - 1].trim_ascii_end().ends_with(b"\\") {
-        start = line_start(bytes, start - 1);
+    while start > 0 {
+        let prev = line_start(bytes, start - 1);
+        if !c::continues(bytes, prev, start - 1) {
+            break;
+        }
+        start = prev;
     }
-    bytes[start..pos]
-        .iter()
-        .find(|b| !matches!(b, b' ' | b'\t'))
-        == Some(&b'#')
+    let first = c::skip_blanks(bytes, start, pos);
+    first < pos && bytes[first] == b'#'
 }
 
 fn line_start(bytes: &[u8], pos: usize) -> usize {
