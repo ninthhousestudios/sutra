@@ -673,6 +673,115 @@ fn unknown_receiver_calls_skip_same_file_scope() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// --- out-of-line definitions after `using namespace` (sutra/550) ----------
+
+const ANIM_HPP: &str = r#"#pragma once
+namespace anim {
+class Mgr { public: static Mgr* make(); void tick(); void stop(); };
+}
+namespace fx { class Mgr { public: void stop(); }; }
+"#;
+
+const ANIM_CPP: &str = r#"#include "anim.hpp"
+using namespace anim;
+Mgr* Mgr::make() { return nullptr; }
+void Mgr::tick() { stop(); }
+void Mgr::stop() {}
+"#;
+
+const BOTH_CPP: &str = r#"#include "anim.hpp"
+using namespace anim;
+using namespace fx;
+void Mgr::stop() {}
+"#;
+
+const LOOP_CPP: &str = r#"#include "anim.hpp"
+int main() { anim::Mgr::make(); return 0; }
+"#;
+
+const ANIM: &str = "src/anim.cpp";
+const LOOP: &str = "src/loop.cpp";
+
+impl Fixture {
+    /// Qualified names of the symbols in `path`, sorted.
+    fn names_in(&self, path: &str) -> Vec<String> {
+        let file = self.db.file_by_path(path).unwrap().unwrap();
+        let mut names: Vec<String> = self
+            .db
+            .find_symbols_by_file(file.id)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.qualified_name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn anim_fixture() -> Fixture {
+    Fixture::parse_files(&[
+        ("src/anim.hpp", ANIM_HPP),
+        (ANIM, ANIM_CPP),
+        ("src/both.cpp", BOTH_CPP),
+        (LOOP, LOOP_CPP),
+    ])
+}
+
+#[test]
+fn out_of_line_definition_takes_the_namespace_of_a_using() {
+    let fx = anim_fixture();
+    assert_eq!(
+        fx.names_in(ANIM),
+        ["anim::Mgr::make", "anim::Mgr::stop", "anim::Mgr::tick"]
+    );
+    // Two `using`s each name a declared `Mgr::stop`: left as written.
+    assert_eq!(fx.names_in("src/both.cpp"), ["Mgr::stop"]);
+    let want = |q: &str| Some((q.to_string(), ANIM.to_string()));
+    assert_eq!(
+        fx.target(LOOP, LOOP_CPP, "anim::Mgr::make()", "make"),
+        want("anim::Mgr::make")
+    );
+    assert_eq!(
+        fx.target(ANIM, ANIM_CPP, "{ stop(); }", "stop"),
+        want("anim::Mgr::stop")
+    );
+    let def = fx
+        .db
+        .symbol_by_qualified_name("anim::Mgr::tick")
+        .unwrap()
+        .unwrap();
+    assert!(
+        def.language_attrs
+            .as_deref()
+            .is_some_and(|a| a.contains(r#""requalified_from":"Mgr::tick""#)),
+        "{:?}",
+        def.language_attrs
+    );
+}
+
+#[test]
+fn header_namespace_change_returns_definitions_to_their_written_name() {
+    let fx = anim_fixture();
+    assert_eq!(fx.names_in(ANIM)[0], "anim::Mgr::make");
+    fx.edit_and_refresh(
+        "src/anim.hpp",
+        &ANIM_HPP.replace("namespace anim", "namespace motion"),
+    );
+    assert_eq!(fx.names_in(ANIM), ["Mgr::make", "Mgr::stop", "Mgr::tick"]);
+    let def = fx
+        .db
+        .symbol_by_qualified_name("Mgr::tick")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !def.language_attrs
+            .as_deref()
+            .is_some_and(|a| a.contains("requalified_from")),
+        "{:?}",
+        def.language_attrs
+    );
+}
+
 /// Bound-ref rate and resolution-method mix on a real C++ tree:
 /// `SUTRA_CPP_CORPUS=/path/to/leveldb cargo test --test cpp-resolution-test
 /// -- --ignored --nocapture`.

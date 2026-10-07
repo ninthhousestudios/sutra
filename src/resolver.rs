@@ -961,7 +961,7 @@ fn innermost_cpp_scope(file_symbols: &[ExtractedSymbol], line: usize) -> Option<
 
 /// A C++ `using` in effect: `using X::f;` is qualifier `X`, member `f`;
 /// `using namespace X;` is member `*`. A global path `::f` has qualifier `::`.
-struct CppUsing<'a> {
+pub(crate) struct CppUsing<'a> {
     qualifier: &'a str,
     member: &'a str,
 }
@@ -970,7 +970,7 @@ struct CppUsing<'a> {
 /// it in the function, class or namespace enclosing both, or at file scope.
 /// A namespace reopened later in the file does not see them, nor does a
 /// file that includes this one.
-fn cpp_usings<'a>(
+pub(crate) fn cpp_usings<'a>(
     file_symbols: &[ExtractedSymbol],
     file_imports: &'a [ExtractedImport],
     line: usize,
@@ -994,6 +994,35 @@ fn cpp_usings<'a>(
             })
         })
         .collect()
+}
+
+/// The names an out-of-line C++ definition written as `written` may stand
+/// for, given the `using`s in effect where it is written, kept to those
+/// `declared` accepts: after `using namespace N;`, `void C::m() {}` may define
+/// `N::C::m`; after `using N::C;`, it may too. The parser names the definition
+/// as written, since which namespace `C` lives in is known only from the
+/// header that declares it (sutra/550). Distinct and in `usings` order.
+pub(crate) fn cpp_using_qualified_names(
+    written: &str,
+    usings: &[CppUsing],
+    declared: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let head = written.split("::").next().unwrap_or(written);
+    let mut names: Vec<String> = Vec::new();
+    for u in usings {
+        if u.member != "*" && u.member != head {
+            continue;
+        }
+        let qualifier = u.qualifier.trim_start_matches("::");
+        if qualifier.is_empty() {
+            continue;
+        }
+        let name = format!("{qualifier}::{written}");
+        if declared(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The symbol `path` names in C++ `scope`. A declaration and its

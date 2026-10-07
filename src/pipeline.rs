@@ -453,29 +453,7 @@ fn resolve_file_refs(
         return Ok((0, 0, 0));
     }
 
-    let extracted_symbols: Vec<parser::ExtractedSymbol> = file_symbols_rows
-        .iter()
-        .map(|s| parser::ExtractedSymbol {
-            qualified_name: s.qualified_name.to_string(),
-            short_name: s.short_name.to_string(),
-            kind: parse_symbol_kind(&s.kind),
-            signature: s.signature.clone(),
-            signature_hash: s.signature_hash.clone(),
-            structural_hash: s.structural_hash.clone(),
-            visibility: s.visibility.clone(),
-            start_line: s.start_line as usize,
-            start_col: s.start_col as usize,
-            end_line: s.end_line as usize,
-            end_col: s.end_col as usize,
-            children: vec![],
-            parent_symbol_id: s.parent_symbol_id,
-            docstring: s.docstring.clone(),
-            cyclomatic: s.cyclomatic.map(|v| v as u32),
-            cognitive: s.cognitive.map(|v| v as u32),
-            flags: 0,
-            language_attrs: None,
-        })
-        .collect();
+    let extracted_symbols = extracted_symbols(file_symbols_rows);
 
     // Carry through refs that were resolved in a prior pass and no longer carry
     // a call-site name (unresolved_name is cleared on resolution). They point at
@@ -516,21 +494,7 @@ fn resolve_file_refs(
         })
         .collect();
 
-    let extracted_imports: Vec<parser::ExtractedImport> = file_imports
-        .iter()
-        .map(|i| parser::ExtractedImport {
-            raw_path: i.imported_path.clone(),
-            line: i.line as usize,
-            // The resolver tells a C++ `using` from an `#include` by kind.
-            kind: if i.kind == parser::cpp::USING_KIND {
-                parser::cpp::USING_KIND
-            } else {
-                "import"
-            },
-            alias: i.alias.clone(),
-            is_test: i.is_test,
-        })
-        .collect();
+    let extracted_imports = extracted_imports(file_imports);
 
     // Language gates the Python class-as-constructor rule in the resolver;
     // absent a file row (should not happen post-parse) fall back to a neutral
@@ -981,10 +945,138 @@ fn entity_change_walk(
 /// derived data that graph and symbol queries read directly. Shared by the full
 /// parse (via [`post_parse_sequence`]) and the query-path incremental refresh
 /// ([`parse_incremental`], sutra/363). Returns the resolution counts.
+/// Symbol rows as the resolver takes them: what the parser extracted, minus
+/// children, flags and attrs, which resolution does not read.
+fn extracted_symbols(rows: Vec<crate::db::SymbolRow>) -> Vec<parser::ExtractedSymbol> {
+    rows.into_iter()
+        .map(|s| parser::ExtractedSymbol {
+            qualified_name: s.qualified_name.to_string(),
+            short_name: s.short_name.to_string(),
+            kind: parse_symbol_kind(&s.kind),
+            signature: s.signature,
+            signature_hash: s.signature_hash,
+            structural_hash: s.structural_hash,
+            visibility: s.visibility,
+            start_line: s.start_line as usize,
+            start_col: s.start_col as usize,
+            end_line: s.end_line as usize,
+            end_col: s.end_col as usize,
+            children: vec![],
+            parent_symbol_id: s.parent_symbol_id,
+            docstring: s.docstring,
+            cyclomatic: s.cyclomatic.map(|v| v as u32),
+            cognitive: s.cognitive.map(|v| v as u32),
+            flags: 0,
+            language_attrs: None,
+        })
+        .collect()
+}
+
+/// Import rows as the resolver takes them.
+fn extracted_imports(rows: Vec<crate::db::ImportRow>) -> Vec<parser::ExtractedImport> {
+    rows.into_iter()
+        .map(|i| parser::ExtractedImport {
+            raw_path: i.imported_path,
+            line: i.line as usize,
+            // The resolver tells a C++ `using` from an `#include` by kind.
+            kind: if i.kind == parser::cpp::USING_KIND {
+                parser::cpp::USING_KIND
+            } else {
+                "import"
+            },
+            alias: i.alias,
+            is_test: i.is_test,
+        })
+        .collect()
+}
+
+/// Give each out-of-line C++ definition the name of the declaration it
+/// defines when a `using` hides the namespace: after `using namespace N;`,
+/// `void C::m() {}` is extracted as `C::m`, but defines the header's
+/// `N::C::m`, and the two pair by name (sutra/550). A definition is renamed
+/// only when its written name declares nothing and exactly one name the
+/// `using`s in effect allow does. It keeps `requalified_from`, so a later
+/// pass can return it to the written name when that becomes declared, or
+/// move it when the header's namespace changes and the file does not.
+/// Runs before resolution, which binds calls by these names. Returns the
+/// number of definitions renamed.
+fn requalify_cpp_out_of_line(db: &Db) -> Result<usize> {
+    let rows = db.cpp_pairing_symbols()?;
+    let declared: HashSet<&str> = rows
+        .iter()
+        .filter(|s| s.declaration_only)
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    let is_declared = |name: &str| declared.contains(name);
+    let mut by_file: HashMap<i64, Vec<&crate::db::CppPairingSymbol>> = HashMap::new();
+    for def in rows.iter().filter(|s| s.out_of_line && !s.declaration_only) {
+        let written = def
+            .requalified_from
+            .as_deref()
+            .unwrap_or(&def.qualified_name);
+        // Paired as it stands: under its written name, or a re-qualified one
+        // whose written name is still undeclared.
+        if is_declared(written) && def.requalified_from.is_none()
+            || is_declared(&def.qualified_name) && !is_declared(written)
+        {
+            continue;
+        }
+        by_file.entry(def.file_id).or_default().push(def);
+    }
+
+    let mut renamed = 0;
+    for (file_id, defs) in by_file {
+        let imports = extracted_imports(db.imports_for_file(file_id)?);
+        // Most unpaired definitions have no `using` naming a declaration;
+        // skip the file's symbols for those. Scope-blind here, so a superset.
+        let any_candidate = defs.iter().any(|def| {
+            let written = def
+                .requalified_from
+                .as_deref()
+                .unwrap_or(&def.qualified_name);
+            let usings = resolver::cpp_usings(&[], &imports, def.start_line as usize);
+            !resolver::cpp_using_qualified_names(written, &usings, is_declared).is_empty()
+        });
+        if !any_candidate && defs.iter().all(|d| d.requalified_from.is_none()) {
+            continue;
+        }
+        let symbols = extracted_symbols(db.find_symbols_by_file(file_id)?);
+        for def in defs {
+            let written = def
+                .requalified_from
+                .as_deref()
+                .unwrap_or(&def.qualified_name);
+            let target = if is_declared(written) {
+                written.to_string()
+            } else {
+                let usings = resolver::cpp_usings(&symbols, &imports, def.start_line as usize);
+                let mut names = resolver::cpp_using_qualified_names(written, &usings, is_declared);
+                match names.pop() {
+                    Some(only) if names.is_empty() => only,
+                    _ => written.to_string(),
+                }
+            };
+            if target != def.qualified_name
+                && db.requalify_symbol(def.id, &target, (target != written).then_some(written))?
+            {
+                renamed += 1;
+            }
+        }
+    }
+    Ok(renamed)
+}
+
 fn resolve_references(db: &Db, workspace_root: &Path) -> Result<(i64, i64, i64)> {
     // Query resolution work from DB — includes freshly-parsed files,
     // dependents of deleted symbols, and orphans from interrupted parses.
     log_phase_rss("post_parse:start");
+    let requalified = requalify_cpp_out_of_line(db)?;
+    if requalified > 0 {
+        info!(
+            count = requalified,
+            "re-qualified C++ out-of-line definitions through using"
+        );
+    }
     let resolution_ids = db.files_needing_resolution()?;
     let resolution_set: HashSet<i64> = resolution_ids.into_iter().collect();
 

@@ -418,6 +418,22 @@ pub struct ResolvedRefRow<'a> {
     pub qualifier: Option<&'a str>,
 }
 
+/// A C++ declaration or out-of-line definition, as
+/// [`Db::cpp_pairing_symbols`] returns it.
+#[derive(Debug, Clone)]
+pub struct CppPairingSymbol {
+    pub id: i64,
+    pub file_id: i64,
+    pub qualified_name: String,
+    pub start_line: i64,
+    /// A bodiless declaration (`language_attrs.declaration_only`).
+    pub declaration_only: bool,
+    /// An out-of-line definition (`language_attrs.out_of_line`).
+    pub out_of_line: bool,
+    /// The name the definition was written with, when a `using` re-qualified it.
+    pub requalified_from: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportRow {
     pub id: i64,
@@ -2005,6 +2021,94 @@ impl Db {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// Every C++ symbol that takes part in declaration/definition pairing:
+    /// bodiless declarations and out-of-line definitions (sutra/550).
+    pub fn cpp_pairing_symbols(&self) -> Result<Vec<CppPairingSymbol>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_id, qualified_name, start_line,
+                    COALESCE(json_extract(language_attrs, '$.declaration_only'), 0),
+                    COALESCE(json_extract(language_attrs, '$.out_of_line'), 0),
+                    json_extract(language_attrs, '$.requalified_from')
+             FROM symbols
+             WHERE json_extract(language_attrs, '$.declaration_only')
+                OR json_extract(language_attrs, '$.out_of_line')",
+        )?;
+        let rows: rusqlite::Result<Vec<CppPairingSymbol>> = stmt
+            .query_map([], |row| {
+                Ok(CppPairingSymbol {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    qualified_name: row.get(2)?,
+                    start_line: row.get(3)?,
+                    declaration_only: row.get(4)?,
+                    out_of_line: row.get(5)?,
+                    requalified_from: row.get(6)?,
+                })
+            })?
+            .collect();
+        Ok(rows?)
+    }
+
+    /// Rename an out-of-line C++ definition to `qualified_name`, recording the
+    /// name it was written with as `requalified_from` (removed when `None`, a
+    /// return to the written name). Keeps `symbols_fts` in step. Returns false,
+    /// changing nothing, when the file already holds a symbol of that name on
+    /// the same line.
+    pub fn requalify_symbol(
+        &self,
+        id: i64,
+        qualified_name: &str,
+        requalified_from: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock();
+        let tx = batch_aware_transaction(&conn)?;
+        let changed = conn.execute(
+            "UPDATE OR IGNORE symbols
+                SET qualified_name = ?2,
+                    language_attrs = CASE WHEN ?3 IS NULL
+                        THEN json_remove(language_attrs, '$.requalified_from')
+                        ELSE json_set(language_attrs, '$.requalified_from', ?3) END
+              WHERE id = ?1",
+            params![id, qualified_name, requalified_from],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let (short_name, docstring, signature): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT short_name, docstring, signature FROM symbols WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        conn.execute("DELETE FROM symbols_fts WHERE symbol_id = ?1", params![id])?;
+        conn.execute(
+            "INSERT INTO symbols_fts (symbol_id, short_name, qualified_name, docstring, signature, lex_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                short_name,
+                qualified_name,
+                docstring,
+                signature,
+                lex_tokens_blob(
+                    &short_name,
+                    qualified_name,
+                    docstring.as_deref(),
+                    signature.as_deref()
+                ),
+            ],
+        )?;
+        conn.execute(
+            "UPDATE index_meta SET data_generation = data_generation + 1 WHERE id = 1",
+            [],
+        )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(true)
     }
 
     /// Return IDs of all files that need ref resolution.
