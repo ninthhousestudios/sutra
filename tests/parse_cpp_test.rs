@@ -227,6 +227,48 @@ fn export_macro_in_class_head() {
     sym(&r, "Slice::size");
 }
 
+/// leveldb `env_posix.cc`: an `#if` inside a mem-initializer list splits the
+/// constructor, and tree-sitter's recovery mis-shapes it — on the real file
+/// the whole namespace became one ERROR node with no symbols. The parser
+/// retries with conditional directives blanked (sutra/551).
+#[test]
+fn conditional_inside_mem_initializer_list() {
+    let r = parse(
+        "namespace leveldb {
+namespace {
+class Limiter {
+ public:
+  Limiter(int max_acquires)
+      :
+#if !defined(NDEBUG)
+        max_acquires_(max_acquires),
+#endif  // !defined(NDEBUG)
+        acquires_allowed_(max_acquires) {}
+  bool Acquire() { return true; }
+ private:
+  int acquires_allowed_;
+};
+}  // namespace
+class PosixEnv {
+ public:
+  void Schedule();
+};
+void PosixEnv::Schedule() {}
+}  // namespace leveldb
+",
+    );
+    assert_eq!(
+        sym(&r, "leveldb::Limiter::Limiter").kind,
+        SymbolKind::Method
+    );
+    assert_eq!(
+        sym(&r, "leveldb::Limiter::acquires_allowed_").kind,
+        SymbolKind::Field
+    );
+    sym(&r, "leveldb::Limiter::Acquire");
+    assert_eq!(all(&r, "leveldb::PosixEnv::Schedule").len(), 2);
+}
+
 #[test]
 fn lambdas_are_not_symbols() {
     let r = parse("void f() { auto l = [](int x) { return x; }; l(1); }");

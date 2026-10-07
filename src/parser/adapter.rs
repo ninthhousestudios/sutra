@@ -54,10 +54,15 @@ impl ParserPool {
         Ok((result, literals))
     }
 
-    /// The syntax tree alone, without the adapter's symbol extraction.
+    /// The syntax tree alone. Extraction runs only when choosing between a
+    /// primary and a fallback tree, so this is the tree `parse_with` reads.
     pub fn tree(&mut self, adapter: &dyn LanguageAdapter, source: &str) -> Result<Tree> {
+        self.parse_best(adapter, source, "").map(|(tree, _)| tree)
+    }
+
+    fn parser(&mut self, adapter: &dyn LanguageAdapter) -> Result<&mut Parser> {
         let lang_id = adapter.language_id();
-        let parser = match self.parsers.entry(lang_id.to_string()) {
+        Ok(match self.parsers.entry(lang_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut p = Parser::new();
@@ -69,13 +74,55 @@ impl ParserPool {
                 p.set_timeout_micros(self.timeout_micros);
                 e.insert(p)
             }
-        };
+        })
+    }
 
-        parser
-            .parse(adapter.grammar_source(source).as_ref(), None)
-            .ok_or_else(|| {
-                SutraError::Parse("tree-sitter parse timed out or returned no tree".into())
+    fn parse_text(&mut self, adapter: &dyn LanguageAdapter, text: &str) -> Result<Tree> {
+        self.parser(adapter)?.parse(text, None).ok_or_else(|| {
+            SutraError::Parse("tree-sitter parse timed out or returned no tree".into())
+        })
+    }
+
+    /// The tree of `source`, and its extraction when one was needed to pick
+    /// it. A primary parse with errors is retried on the adapter's
+    /// [`fallback_grammar_source`](LanguageAdapter::fallback_grammar_source),
+    /// and the fallback wins on strictly more symbols, or on as many when it
+    /// parses clean (the primary's error mis-shaped a symbol). Symbols, not
+    /// error extent, are the yardstick: a whole-file ERROR root still yields
+    /// its intact children, while a fallback with fewer error bytes can nest
+    /// the rest of the file inside one function (astrolog `xscreen.cpp`,
+    /// sutra/551).
+    fn parse_best(
+        &mut self,
+        adapter: &dyn LanguageAdapter,
+        source: &str,
+        file_path: &str,
+    ) -> Result<(Tree, Option<ParseResult>)> {
+        let tree = self.parse_text(adapter, adapter.grammar_source(source).as_ref())?;
+        if !tree.root_node().has_error() {
+            return Ok((tree, None));
+        }
+        let Some(fallback) = adapter.fallback_grammar_source(source) else {
+            return Ok((tree, None));
+        };
+        let alt = self.parse_text(adapter, &fallback)?;
+        let extract = |tree: &Tree| {
+            adapter.parse(&ParseContext {
+                source: source.as_bytes(),
+                tree,
+                file_path,
             })
+        };
+        let (primary, secondary) = (extract(&tree)?, extract(&alt)?);
+        let count = |r: &ParseResult| super::flatten_symbols(&r.symbols).len();
+        let (alt_n, primary_n) = (count(&secondary), count(&primary));
+        Ok(
+            if alt_n > primary_n || (alt_n == primary_n && !alt.root_node().has_error()) {
+                (alt, Some(secondary))
+            } else {
+                (tree, Some(primary))
+            },
+        )
     }
 
     fn parse_tree(
@@ -84,13 +131,15 @@ impl ParserPool {
         source: &str,
         file_path: &str,
     ) -> Result<(Tree, ParseResult)> {
-        let tree = self.tree(adapter, source)?;
-        let ctx = ParseContext {
-            source: source.as_bytes(),
-            tree: &tree,
-            file_path,
+        let (tree, result) = self.parse_best(adapter, source, file_path)?;
+        let mut result = match result {
+            Some(result) => result,
+            None => adapter.parse(&ParseContext {
+                source: source.as_bytes(),
+                tree: &tree,
+                file_path,
+            })?,
         };
-        let mut result = adapter.parse(&ctx)?;
 
         // A whole-file test target (Rust `tests/`, Dart `test/`) carries no
         // per-item attribute for an adapter's `test_line_ranges` to find, so
@@ -183,6 +232,15 @@ pub trait LanguageAdapter: Send + Sync {
     /// adapter hide syntax its grammar misparses (C++ export macros).
     fn grammar_source<'a>(&self, source: &'a str) -> Cow<'a, str> {
         Cow::Borrowed(source)
+    }
+    /// A second grammar text, tried only when the
+    /// [`grammar_source`](Self::grammar_source) parse has errors; the pool
+    /// keeps whichever tree yields more symbols. Same
+    /// byte-preservation contract. Lets an adapter try a rewrite that is
+    /// right more often than not but must not replace a clean parse (C/C++
+    /// conditional directives, sutra/551).
+    fn fallback_grammar_source(&self, _source: &str) -> Option<String> {
+        None
     }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult>;
     /// Line ranges (1-based, inclusive) covering test-only code — Rust's
@@ -433,6 +491,9 @@ impl LanguageAdapter for CAdapter {
     fn grammar(&self) -> Language {
         tree_sitter_c::LANGUAGE.into()
     }
+    fn fallback_grammar_source(&self, source: &str) -> Option<String> {
+        super::c::blank_conditional_directives(source)
+    }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult> {
         super::c::parse(ctx)
     }
@@ -458,6 +519,9 @@ impl LanguageAdapter for CppAdapter {
     }
     fn grammar_source<'a>(&self, source: &'a str) -> Cow<'a, str> {
         super::cpp::blank_export_macros(source)
+    }
+    fn fallback_grammar_source(&self, source: &str) -> Option<String> {
+        super::c::blank_conditional_directives(&super::cpp::blank_export_macros(source))
     }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult> {
         super::cpp::parse(ctx)
@@ -607,6 +671,8 @@ pub fn default_registry() -> LanguageRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::Duration;
 
     #[test]
     fn language_for_path_covers_every_registered_adapter() {
@@ -930,5 +996,55 @@ mod tests {
         assert_eq!(lang("src/util.c"), Some("c"));
         assert_eq!(lang("stubs/api.pyi"), Some("python"));
         assert_eq!(lang("README.md"), None);
+    }
+
+    /// C++ with a fallback that drops every `}`, so everything after the
+    /// first function nests inside it: fewer symbols than the primary.
+    struct DegradingFallback;
+    impl LanguageAdapter for DegradingFallback {
+        fn language_id(&self) -> &str {
+            "cpp"
+        }
+        fn extensions(&self) -> &[&str] {
+            &["cpp"]
+        }
+        fn grammar(&self) -> Language {
+            tree_sitter_cpp::LANGUAGE.into()
+        }
+        fn fallback_grammar_source(&self, source: &str) -> Option<String> {
+            Some(source.replace('}', " "))
+        }
+        fn parse(&self, ctx: &ParseContext) -> Result<ParseResult> {
+            super::super::cpp::parse(ctx)
+        }
+    }
+
+    fn names(r: &ParseResult) -> Vec<&str> {
+        r.symbols
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect()
+    }
+
+    /// A fallback with fewer error bytes is not enough: it must not cost
+    /// symbols the primary's error recovery kept (sutra/551, xscreen.cpp).
+    #[test]
+    fn fallback_that_loses_symbols_is_rejected() {
+        let src = "int a() { return 1; }\nint b() { return 2; }\nint c( { }\n";
+        let mut pool = ParserPool::new(Duration::from_secs(5));
+        let r = pool.parse_with(&DegradingFallback, src, "t.cpp").unwrap();
+        assert!(names(&r).starts_with(&["a", "b"]), "{:?}", names(&r));
+        let tree = pool.tree(&DegradingFallback, src).unwrap();
+        assert!(tree.root_node().has_error(), "tree() picks the same tree");
+    }
+
+    /// A clean primary parse never consults the fallback.
+    #[test]
+    fn clean_parse_skips_fallback() {
+        let src = "int a() { return 1; }\nint b() { return 2; }\n";
+        let mut pool = ParserPool::new(Duration::from_secs(5));
+        let r = pool.parse_with(&DegradingFallback, src, "t.cpp").unwrap();
+        assert_eq!(names(&r), ["a", "b"]);
+        assert!(r.parsed_ok);
     }
 }

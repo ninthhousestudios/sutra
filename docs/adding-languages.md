@@ -547,6 +547,18 @@ extraction is not copy-pasted.
   - `decltype(member)` in argument lists.
 
   Budget for it in the adapter's error tolerance.
+- **Conditional directives that split a construct** (`#if` inside a
+  mem-initializer list, leveldb `env_posix.cc`) can wrap the rest of the
+  file in one ERROR node, leaving no symbols. When the primary parse has
+  errors, the parser pool re-parses with every `#if`/`#else`/`#endif` line
+  blanked (`LanguageAdapter::fallback_grammar_source`, C and C++) and keeps
+  the fallback only if it yields more symbols, or as many with a clean parse
+  (sutra/551). Symbol count is the yardstick because error-byte coverage
+  misranks: astrolog `xscreen.cpp` has a whole-file ERROR root whose intact
+  children still extract, and its fallback nests the file tail in one
+  function. ERROR nodes are deliberately not descended into: in
+  `env_posix.cc` a class swallows the rest of the file, so its "members"
+  would be misattributed.
 - **tree-sitter-cpp defects:**
   - comma expressions inside parenthesized conditions;
   - `T *this;` local declarations, which Ghidra emits.

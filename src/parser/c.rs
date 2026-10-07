@@ -74,6 +74,89 @@ impl Dialect {
 }
 
 // ---------------------------------------------------------------------------
+// Conditional-directive fallback
+// ---------------------------------------------------------------------------
+
+/// `source` with every conditional directive line (`#if`, `#ifdef`, `#ifndef`,
+/// `#elif`, `#elifdef`, `#elifndef`, `#else`, `#endif`, continuations
+/// included) overwritten by spaces, or `None` when it has none.
+///
+/// tree-sitter parses a conditional as a block of whole declarations or
+/// statements, so one that splits a construct — `#if` inside a constructor's
+/// mem-initializer list (leveldb `env_posix.cc`) — wraps everything after it
+/// in an ERROR node and the file yields no symbols (sutra/551). With the
+/// directives gone every branch reads as live code, which is valid far more
+/// often than the conditional itself. It is also wrong sometimes (two
+/// branches that each open a function head), so it is a fallback the parser
+/// pool takes only when it reduces error coverage, never the primary parse.
+///
+/// Length-preserving and ASCII-only, like `cpp::blank_export_macros`, so
+/// node offsets stay valid against the original source.
+pub(super) fn blank_conditional_directives(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let mut end = line_end(bytes, line_start);
+        let hash = skip_blanks(bytes, line_start, end);
+        if bytes.get(hash) == Some(&b'#') && is_conditional_directive(bytes, hash + 1, end) {
+            // A trailing backslash continues the directive onto the next line.
+            while end < bytes.len() && continues(bytes, hash, end) {
+                end = line_end(bytes, end + 1);
+            }
+            let buf = out.get_or_insert_with(|| bytes.to_vec());
+            buf[hash..end]
+                .iter_mut()
+                .filter(|b| !matches!(b, b'\n' | b'\r'))
+                .for_each(|b| *b = b' ');
+        }
+        line_start = end + 1;
+    }
+    out.map(|buf| {
+        // Every byte overwritten was part of a line we blanked whole, so any
+        // multi-byte character in a trailing comment went with it entirely.
+        String::from_utf8(buf).expect("invariant: whole directive lines were blanked")
+    })
+}
+
+/// Index of the `\n` ending the line that starts at `start`, or `len`.
+fn line_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |p| start + p)
+}
+
+/// Whether the line `start..end` ends in a backslash (before any `\r`).
+fn continues(bytes: &[u8], start: usize, end: usize) -> bool {
+    let line = bytes[start..end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&bytes[start..end]);
+    line.last() == Some(&b'\\')
+}
+
+fn skip_blanks(bytes: &[u8], mut i: usize, end: usize) -> usize {
+    while i < end && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the directive name after a `#` at `start` opens, continues or
+/// closes a conditional.
+fn is_conditional_directive(bytes: &[u8], start: usize, end: usize) -> bool {
+    let name_start = skip_blanks(bytes, start, end);
+    let name_end = bytes[name_start..end]
+        .iter()
+        .position(|b| !b.is_ascii_alphabetic())
+        .map_or(end, |p| name_start + p);
+    matches!(
+        &bytes[name_start..name_end],
+        b"if" | b"ifdef" | b"ifndef" | b"elif" | b"elifdef" | b"elifndef" | b"else" | b"endif"
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Symbol flags
 // ---------------------------------------------------------------------------
 
@@ -1528,5 +1611,30 @@ int f(int x) {
         assert_eq!(s.children.len(), 2);
         assert_eq!(s.children[0].short_name, "a");
         assert_eq!(s.children[0].kind, SymbolKind::Field);
+    }
+
+    #[test]
+    fn conditional_directives_blanked_length_preserving() {
+        let src = "#ifndef X_H\n#define X_H\nint f(int a,\n  # if defined(A) && \\\r\n    B\nint b,\n#endif // déjà\nint c);\n#include <x.h>\n";
+        let out = blank_conditional_directives(src).expect("has directives");
+        assert_eq!(out.len(), src.len());
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines[0].trim(), "");
+        assert_eq!(lines[1], "#define X_H");
+        assert_eq!(lines[3].trim(), "", "indented `# if` blanked");
+        assert_eq!(lines[4].trim(), "", "backslash continuation (CRLF) blanked");
+        assert_eq!(lines[5], "int b,");
+        assert_eq!(
+            lines[6].trim(),
+            "",
+            "trailing multi-byte comment blanked whole"
+        );
+        assert_eq!(lines[8], "#include <x.h>");
+    }
+
+    #[test]
+    fn no_conditional_directives_is_none() {
+        let src = "#define IFX 1\n#include \"ifdef.h\"\n#pragma once\nint x;\n";
+        assert!(blank_conditional_directives(src).is_none());
     }
 }
