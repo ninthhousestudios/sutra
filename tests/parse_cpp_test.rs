@@ -588,12 +588,11 @@ fn pipeline_call_binds_out_of_line_definition() {
     assert_eq!(target.id, def.id);
 }
 
-// DEFECT: `impact::handle` resolves a qualified name through
-// `symbol_by_qualified_name`, which picks an arbitrary row of the
-// declaration/definition pair (here the header declaration, which has no
-// inbound refs because calls bind the definition), so it reports 0 callers.
+// `impact::handle` resolves a qualified name through
+// `symbol_by_qualified_name`, which must pick the bodied definition of the
+// declaration/definition pair: the header declaration has no inbound refs
+// because calls bind the definition (sutra/546).
 #[test]
-#[ignore = "defect: impact resolves Widget::run to the bodiless header declaration, reporting 0 callers"]
 fn pipeline_impact_on_out_of_line_method_reports_caller() {
     let p = pipeline_fixture();
     let result = impact::handle(

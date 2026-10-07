@@ -1316,6 +1316,13 @@ impl Db {
     }
 
     /// Fetch a symbol by its fully qualified name.
+    ///
+    /// Several rows can share a qualified name (a Rust struct and its `impl`
+    /// blocks, a C++ header declaration and its out-of-line definition). A
+    /// bodied row wins over a `declaration_only` one — calls bind the
+    /// definition, so the declaration has no inbound refs (sutra/546) — then
+    /// the lowest id, which is what the unordered lookup returned before
+    /// (`idx_symbols_qualified_name` yields rowid order within a key).
     pub fn symbol_by_qualified_name(&self, name: &str) -> Result<Option<SymbolRow>> {
         let conn = self.conn.lock();
         match conn.query_row(
@@ -1324,7 +1331,9 @@ impl Db {
                     start_line, start_col, end_line, end_col,
                     parent_symbol_id, docstring, pagerank,
                     cyclomatic, cognitive, flags, language_attrs
-             FROM symbols WHERE qualified_name = ?1",
+             FROM symbols WHERE qualified_name = ?1
+             ORDER BY COALESCE(json_extract(language_attrs, '$.declaration_only'), 0), id
+             LIMIT 1",
             params![name],
             map_symbol_row,
         ) {

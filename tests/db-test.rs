@@ -295,6 +295,65 @@ fn test_resolve_symbol_by_qualified_name() {
 }
 
 #[test]
+fn test_resolve_symbol_prefers_bodied_row_over_declaration_only() {
+    let (_dir, db) = setup_db();
+    let header = db
+        .upsert_file("include/widget.h", "cpp", "h1", 100, true)
+        .unwrap();
+    let source = db
+        .upsert_file("src/widget.cpp", "cpp", "c1", 100, true)
+        .unwrap();
+    // The declaration is inserted first, so it holds the lower id.
+    let decl = db
+        .insert_symbol(&InsertSymbolParams {
+            file_id: header,
+            qualified_name: "Widget::run",
+            short_name: "run",
+            kind: "method",
+            signature: None,
+            signature_hash: None,
+            structural_hash: None,
+            visibility: None,
+            start_line: 3,
+            start_col: 0,
+            end_line: 3,
+            end_col: 0,
+            parent_symbol_id: None,
+            docstring: None,
+            cyclomatic: None,
+            cognitive: None,
+            flags: 0,
+            language_attrs: Some(r#"{"declaration_only":true}"#),
+        })
+        .unwrap();
+    let def = seed_symbol(&db, source, "Widget::run", "run", "method");
+    assert!(decl < def);
+
+    let resolved = db.resolve_symbol("Widget::run", None).unwrap().unwrap();
+    assert_eq!(resolved.id, def);
+    match db.resolve_symbol_diagnostic("Widget::run", None).unwrap() {
+        sutra::db::ResolveResult::Unique(sym) => assert_eq!(sym.id, def),
+        _ => panic!("expected Unique"),
+    }
+}
+
+#[test]
+fn test_resolve_symbol_shared_rust_qualified_name_picks_lowest_id() {
+    // A Rust struct and its impl share a qualified name and neither is
+    // declaration_only: the first-inserted row wins, as it did before the
+    // declaration_only ordering was added (sutra/546).
+    let (_dir, db) = setup_db();
+    let impl_file = seed_file(&db, "src/a_impl.rs");
+    let struct_file = seed_file(&db, "src/b_struct.rs");
+    let impl_id = seed_symbol(&db, impl_file, "lib::Foo", "Foo", "impl");
+    let struct_id = seed_symbol(&db, struct_file, "lib::Foo", "Foo", "struct");
+    assert!(impl_id < struct_id);
+
+    let resolved = db.resolve_symbol("lib::Foo", None).unwrap().unwrap();
+    assert_eq!(resolved.id, impl_id);
+}
+
+#[test]
 fn test_resolve_symbol_by_short_name() {
     let (_dir, db) = setup_db();
     let fid = seed_file(&db, "src/lib.rs");
