@@ -518,10 +518,10 @@ impl LanguageAdapter for CppAdapter {
         tree_sitter_cpp::LANGUAGE.into()
     }
     fn grammar_source<'a>(&self, source: &'a str) -> Cow<'a, str> {
-        super::cpp::blank_export_macros(source)
+        super::cpp::blank_macros(source)
     }
     fn fallback_grammar_source(&self, source: &str) -> Option<String> {
-        super::c::blank_conditional_directives(&super::cpp::blank_export_macros(source))
+        super::c::blank_conditional_directives(&super::cpp::blank_macros(source))
     }
     fn parse(&self, ctx: &ParseContext) -> Result<ParseResult> {
         super::cpp::parse(ctx)

@@ -542,7 +542,17 @@ extraction is not copy-pasted.
 
 - **Macro noise dominates parse errors on real C++.** Common sources:
   - export macros between `class` and the name (`class LEVELDB_EXPORT DB`);
-  - thread-safety annotations after declarators (`GUARDED_BY(mu_)`);
+  - thread-safety annotations after declarators (`GUARDED_BY(mu_)`,
+    `void Lock() EXCLUSIVE_LOCK_FUNCTION()`), which tree-sitter reads as the
+    declarator, so a method named after the macro replaces the real member.
+
+  The C++ adapter blanks the first two before parsing
+  (`cpp::blank_macros`, sutra/545, sutra/548). The annotation rule needs a
+  real declarator before the macro, so statement macros (`if (x)
+  CHECK(y);`), `Status OK(x);`, and K&R `f P((int))` wrappers are left
+  alone. Its backward token scan skips comments and directive lines: without
+  that, `// their own inverse` reads as a type and a name, and 2283 Hyprland
+  test-macro lines were blanked.
   - `if UNLIKELY(x)`;
   - `decltype(member)` in argument lists.
 

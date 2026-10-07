@@ -90,7 +90,7 @@ impl Dialect {
 /// branches that each open a function head), so it is a fallback the parser
 /// pool takes only when it reduces error coverage, never the primary parse.
 ///
-/// Length-preserving and ASCII-only, like `cpp::blank_export_macros`, so
+/// Length-preserving and ASCII-only, like `cpp::blank_macros`, so
 /// node offsets stay valid against the original source.
 pub(super) fn blank_conditional_directives(source: &str) -> Option<String> {
     let bytes = source.as_bytes();

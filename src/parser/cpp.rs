@@ -29,19 +29,26 @@ pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
     c::parse_dialect(ctx, Dialect::Cpp)
 }
 
-/// `source` with export macros in class heads (`class LEVELDB_EXPORT Slice {`,
-/// `class GTEST_API_ [[nodiscard]] Test : Base {`) overwritten by spaces.
-/// tree-sitter-cpp cannot know the macro expands to nothing, so it reads the
-/// whole class as a function returning `class LEVELDB_EXPORT` whose body is
-/// the member list, and the class and every member vanish (sutra/545).
+/// `source` with macros that expand to nothing overwritten by spaces, where
+/// tree-sitter-cpp would otherwise read them as names. Two shapes:
+///
+/// - Export macros in class heads (`class LEVELDB_EXPORT Slice {`,
+///   `class GTEST_API_ [[nodiscard]] Test : Base {`). The whole class reads as
+///   a function returning `class LEVELDB_EXPORT` whose body is the member
+///   list, and the class and every member vanish (sutra/545). A head
+///   qualifies when, after the class key, a run of ALL_CAPS identifiers and
+///   `[[...]]` attributes ends in one more identifier (the name) followed by
+///   `{`, a base clause `:`, or `final`; everything but the name is a macro.
+///   `struct FOO bar;` (a variable of type `struct FOO`) never matches.
+/// - Annotation macro calls after a declarator (`void Lock()
+///   EXCLUSIVE_LOCK_FUNCTION() {`, `T x_ GUARDED_BY(mu_);`). The macro reads
+///   as the declarator, so `Lock` and `x_` vanish and a method named after
+///   the macro appears (sutra/548). See [`annotation_macro_span`].
 ///
 /// Blanking is length-preserving and ASCII-only, so the tree parsed from the
 /// result has the same byte offsets as the original, which keeps serving node
-/// text. A head qualifies when, after the class key, a run of ALL_CAPS
-/// identifiers and `[[...]]` attributes ends in one more identifier (the name)
-/// followed by `{`, a base clause `:`, or `final`; everything but the name is
-/// a macro. `struct FOO bar;` (a variable of type `struct FOO`) never matches.
-pub(super) fn blank_export_macros(source: &str) -> Cow<'_, str> {
+/// text.
+pub(super) fn blank_macros(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -51,8 +58,15 @@ pub(super) fn blank_export_macros(source: &str) -> Cow<'_, str> {
             continue;
         }
         let end = ident_end(bytes, i);
-        if matches!(&bytes[i..end], b"class" | b"struct" | b"union") {
+        let word = &bytes[i..end];
+        if matches!(word, b"class" | b"struct" | b"union") {
             macro_spans_after_class_key(bytes, end, &mut spans);
+        } else if is_macro_name(word)
+            && let Some(span) = annotation_macro_span(bytes, i, end, spans.last().copied())
+        {
+            spans.push(span);
+            i = span.1;
+            continue;
         }
         i = end;
     }
@@ -103,6 +117,332 @@ fn macro_spans_after_class_key(bytes: &[u8], mut pos: usize, spans: &mut Vec<(us
     }
     // Attributes between macros stay: tree-sitter parses `class [[x]] Name`.
     spans.extend_from_slice(macros);
+}
+
+/// The span of `MACRO(args)` named at `name_start..name_end` when it trails a
+/// declarator and is followed by what a declarator is followed by (`{ ; = , :`,
+/// a trailing specifier, or another such macro).
+///
+/// The declarator is either a parameter list whose `(` follows a non-macro
+/// name (`void Lock() const X()`, not `if (c) X(y);` and not `TEST(a, b)
+/// X(y)`, unless `previous` is the annotation macro just before), or a name
+/// with a type before it (`VersionSet* const versions_ X(m)`, `T a_[N]
+/// X(m)`). A lone `Status OK(x)` or `const int MAX(3)` is a declaration whose
+/// declarator *is* the caps name, so the type must be distinct from the
+/// name and not a builtin.
+fn annotation_macro_span(
+    bytes: &[u8],
+    name_start: usize,
+    name_end: usize,
+    previous: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let open = skip_ws(bytes, name_end);
+    // `f P((int, char*))` is a K&R prototype wrapper: the macro's argument is
+    // the parameter list, so blanking it would leave a variable.
+    if bytes.get(open) != Some(&b'(')
+        || bytes.get(skip_ws(bytes, open + 1)) == Some(&b'(')
+        || in_directive_line(bytes, name_start)
+    {
+        return None;
+    }
+    let end = matching_close(bytes, open)? + 1;
+    (trails_declarator(bytes, name_start, previous) && opens_declarator_tail(bytes, end))
+        .then_some((name_start, end))
+}
+
+/// Specifiers that may sit between a parameter list and an annotation macro.
+const FUNCTION_QUALIFIERS: &[&[u8]] = &[b"const", b"volatile", b"override", b"final", b"noexcept"];
+
+/// Specifiers that may sit between a declaration's type and its name.
+const DECL_SPECIFIERS: &[&[u8]] = &[
+    b"const",
+    b"volatile",
+    b"static",
+    b"extern",
+    b"mutable",
+    b"inline",
+    b"constexpr",
+    b"constinit",
+    b"thread_local",
+    b"register",
+    b"typedef",
+    b"friend",
+    b"virtual",
+    b"explicit",
+];
+
+/// Keywords that open a statement or expression, so they are never a
+/// declarator name nor the type before one.
+const STATEMENT_KEYWORDS: &[&[u8]] = &[
+    b"return",
+    b"case",
+    b"default",
+    b"goto",
+    b"throw",
+    b"new",
+    b"delete",
+    b"else",
+    b"do",
+    b"co_return",
+    b"co_yield",
+    b"co_await",
+    b"sizeof",
+    b"alignof",
+    b"typeid",
+    b"operator",
+    b"using",
+    b"namespace",
+    b"class",
+    b"struct",
+    b"union",
+    b"enum",
+    b"template",
+    b"typename",
+    b"this",
+    b"true",
+    b"false",
+    b"nullptr",
+];
+
+/// Builtin type keywords: a type before a declarator, never the declarator.
+const BUILTIN_TYPES: &[&[u8]] = &[
+    b"void",
+    b"bool",
+    b"char",
+    b"wchar_t",
+    b"char8_t",
+    b"char16_t",
+    b"char32_t",
+    b"short",
+    b"int",
+    b"long",
+    b"float",
+    b"double",
+    b"signed",
+    b"unsigned",
+    b"auto",
+];
+
+/// Names before a `(` whose parenthesized group is not a parameter list.
+const NOT_FUNCTION_NAME: &[&[u8]] = &[
+    b"if",
+    b"while",
+    b"for",
+    b"switch",
+    b"catch",
+    b"constexpr",
+    b"return",
+    b"sizeof",
+    b"alignof",
+    b"alignas",
+    b"decltype",
+    b"typeid",
+    b"static_assert",
+    b"foreach",
+    b"throw",
+    b"co_await",
+    b"delete",
+    b"new",
+    b"defined",
+];
+
+fn trails_declarator(bytes: &[u8], mut pos: usize, previous: Option<(usize, usize)>) -> bool {
+    let mut qualified = false;
+    loop {
+        let Some(p) = prev_code_byte(bytes, pos) else {
+            return false;
+        };
+        match bytes[p] {
+            b')' => return follows_parameter_list(bytes, p, previous),
+            b'&' => {
+                qualified = true;
+                pos = p;
+            }
+            b']' if !qualified && p > 0 && bytes[p - 1] != b']' => {
+                return matching_open(bytes, p, b'[', b']')
+                    .and_then(|open| prev_code_byte(bytes, open))
+                    .is_some_and(|q| {
+                        ident_before(bytes, q + 1).is_some_and(|s| declarator_name(bytes, s, q + 1))
+                    });
+            }
+            b if is_ident_byte(b) => {
+                let Some(s) = ident_before(bytes, p + 1) else {
+                    return false;
+                };
+                if FUNCTION_QUALIFIERS.contains(&&bytes[s..=p]) {
+                    qualified = true;
+                    pos = s;
+                } else {
+                    return !qualified && declarator_name(bytes, s, p + 1);
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the `)` at `close` ends a parameter list: its `(` follows a
+/// function name, or the annotation macro `previous` (a chain).
+fn follows_parameter_list(bytes: &[u8], close: usize, previous: Option<(usize, usize)>) -> bool {
+    let Some(name_end) = matching_open(bytes, close, b'(', b')')
+        .and_then(|open| prev_code_byte(bytes, open))
+        .map(|q| q + 1)
+    else {
+        return false;
+    };
+    let Some(s) = ident_before(bytes, name_end) else {
+        return false;
+    };
+    let name = &bytes[s..name_end];
+    if is_macro_name(name) {
+        return previous == Some((s, close + 1));
+    }
+    !NOT_FUNCTION_NAME.contains(&name)
+}
+
+/// Whether `bytes[start..end]` is a declarator name with a type before it,
+/// past specifiers and `*`/`&`.
+fn declarator_name(bytes: &[u8], start: usize, end: usize) -> bool {
+    let name = &bytes[start..end];
+    if is_macro_name(name)
+        || STATEMENT_KEYWORDS.contains(&name)
+        || BUILTIN_TYPES.contains(&name)
+        || DECL_SPECIFIERS.contains(&name)
+    {
+        return false;
+    }
+    let mut pos = start;
+    loop {
+        let Some(p) = prev_code_byte(bytes, pos) else {
+            return false;
+        };
+        match bytes[p] {
+            b'*' | b'&' => pos = p,
+            b'>' => return p == 0 || bytes[p - 1] != b'-',
+            b if is_ident_byte(b) => {
+                let Some(s) = ident_before(bytes, p + 1) else {
+                    return false;
+                };
+                let ty = &bytes[s..=p];
+                if DECL_SPECIFIERS.contains(&ty) {
+                    pos = s;
+                } else {
+                    return !STATEMENT_KEYWORDS.contains(&ty);
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether what follows an annotation macro ending at `end` can follow a
+/// declarator.
+fn opens_declarator_tail(bytes: &[u8], end: usize) -> bool {
+    let p = skip_ws(bytes, end);
+    match bytes.get(p) {
+        Some(b'{' | b';' | b'=' | b',') => true,
+        Some(b':') => bytes.get(p + 1) != Some(&b':'),
+        Some(&b) if is_ident_start(b) => {
+            let e = ident_end(bytes, p);
+            let word = &bytes[p..e];
+            matches!(
+                word,
+                b"const" | b"volatile" | b"override" | b"final" | b"noexcept" | b"try"
+            ) || (is_macro_name(word) && bytes.get(skip_ws(bytes, e)) == Some(&b'('))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `pos` is on a preprocessor directive line (`#define F(x) x G(y)`),
+/// counting `\\`-continued lines as part of the directive.
+fn in_directive_line(bytes: &[u8], pos: usize) -> bool {
+    let mut start = line_start(bytes, pos);
+    while start >= 2 && bytes[..start - 1].trim_ascii_end().ends_with(b"\\") {
+        start = line_start(bytes, start - 1);
+    }
+    bytes[start..pos]
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t'))
+        == Some(&b'#')
+}
+
+fn line_start(bytes: &[u8], pos: usize) -> usize {
+    bytes[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1)
+}
+
+/// Index of the last byte before `pos` that is neither whitespace nor in a
+/// comment or directive line, so `#define SP CSharedPointer` and `// their
+/// own inverse` are not read as a type and a name. A `//` inside a string
+/// literal also cuts the line there, which only ever rejects a candidate.
+fn prev_code_byte(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let p = bytes[..pos]
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())?;
+        if p > 0 && &bytes[p - 1..=p] == b"*/" {
+            pos = bytes[..p - 1].windows(2).rposition(|w| w == b"/*")?;
+            continue;
+        }
+        let line_start = line_start(bytes, p);
+        if in_directive_line(bytes, p + 1) {
+            pos = line_start;
+            continue;
+        }
+        match bytes[line_start..=p].windows(2).position(|w| w == b"//") {
+            Some(c) => pos = line_start + c,
+            None => return Some(p),
+        }
+    }
+}
+
+/// Start of the identifier ending at `end`, if the bytes before `end` form
+/// one.
+fn ident_before(bytes: &[u8], end: usize) -> Option<usize> {
+    let start = end
+        - bytes[..end]
+            .iter()
+            .rev()
+            .take_while(|&&b| is_ident_byte(b))
+            .count();
+    (start < end && is_ident_start(bytes[start])).then_some(start)
+}
+
+/// Index of the `)` closing the `(` at `open`.
+fn matching_close(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Index of the `open` byte matching the `close` byte at `at`.
+fn matching_open(bytes: &[u8], at: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=at).rev() {
+        if bytes[i] == close {
+            depth += 1;
+        } else if bytes[i] == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -2221,7 +2561,7 @@ int f(int x) {
     }
 
     #[test]
-    fn blank_export_macros_leaves_non_heads_alone() {
+    fn blank_macros_leaves_non_heads_alone() {
         for src in [
             "struct STAT st;",
             "class LEVELDB_EXPORT Fwd;",
@@ -2232,13 +2572,84 @@ int f(int x) {
             "class MY_CLASS {};",
         ] {
             assert!(
-                matches!(blank_export_macros(src), Cow::Borrowed(_)),
+                matches!(blank_macros(src), Cow::Borrowed(_)),
                 "rewrote {src:?}"
             );
         }
+        assert_eq!(blank_macros("class X_API Foo {};"), "class       Foo {};");
+    }
+
+    #[test]
+    fn annotation_macros_after_declarators() {
+        let r = parse_cpp(concat!(
+            "class Mutex {\n",
+            " public:\n",
+            "  void Lock() EXCLUSIVE_LOCK_FUNCTION() { mu_.lock(); }\n",
+            "  void AssertHeld() const ASSERT_EXCLUSIVE_LOCK() {}\n",
+            "  explicit Mutex(int* mu) EXCLUSIVE_LOCK_FUNCTION(mu) : mu_(mu) {}\n",
+            "  Status Recover(VersionEdit* edit)\n",
+            "      EXCLUSIVE_LOCKS_REQUIRED(mutex_) LOCKS_EXCLUDED(other_);\n",
+            "  VersionSet* const versions_ GUARDED_BY(mutex_);\n",
+            "  std::deque<Writer*> writers_ GUARDED_BY(mutex_);\n",
+            "  Stats stats_[config::kLevels] GUARDED_BY(mutex_);\n",
+            "  int x_ GUARDED_BY(mu_) = 0;\n",
+            "};\n",
+        ));
+        for name in [
+            "Mutex::Lock",
+            "Mutex::AssertHeld",
+            "Mutex::Recover",
+            "Mutex::versions_",
+            "Mutex::writers_",
+            "Mutex::stats_",
+            "Mutex::x_",
+        ] {
+            sym(&r, name);
+        }
+        assert!(
+            !flat(&r)
+                .iter()
+                .any(|s| is_macro_name(s.short_name.as_bytes())),
+            "macro became a symbol: {:?}",
+            r.symbols
+                .iter()
+                .map(|s| &s.qualified_name)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn blank_macros_leaves_macro_calls_in_code_alone() {
+        for src in [
+            "void f() { if (x) RETURN_IF_ERROR(s); }",
+            "void f() { while (x) STEP(y); for (;;) STEP(z); }",
+            "void f() { return CHECK(x); }",
+            "void f() { else_ FOO(x); }",
+            "void f() { (void) FOO(x); }",
+            "static Status OK(1);",
+            "const int MAX_SIZE(10);",
+            "static const std::string NAME(\"x\");",
+            "TEST(A, B) { EXPECT_EQ(a, b); }",
+            "DEFINE_A(x) DEFINE_B(y);",
+            "#define F(x) x G(y);",
+            "void f() { x = a * b; FOO(c); }",
+            "[[nodiscard]] FOO(x);",
+            "void f() {\n  // their own inverse\n  EXPECT_EQ(a, b);\n}",
+            "void f() {\n  /* a b */ EXPECT_EQ(a, b);\n}",
+            "#define SP CSharedPointer\nTEST_CASE(groups) {}",
+            "extern void InitColors P((void));",
+            "#define A \\\n  B C\nTEST_CASE(groups) {}",
+            "void f() {\n#endif\n  if UNLIKELY (!offer) {}\n}",
+        ] {
+            assert!(
+                matches!(blank_macros(src), Cow::Borrowed(_)),
+                "rewrote {src:?}: {:?}",
+                blank_macros(src)
+            );
+        }
         assert_eq!(
-            blank_export_macros("class X_API Foo {};"),
-            "class       Foo {};"
+            blank_macros("int a_ GUARDED_BY(m);"),
+            "int a_              ;"
         );
     }
 
