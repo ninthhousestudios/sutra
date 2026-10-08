@@ -30,7 +30,7 @@ pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
 }
 
 /// `source` with macros that expand to nothing overwritten by spaces, where
-/// tree-sitter-cpp would otherwise read them as names. Two shapes:
+/// tree-sitter-cpp would otherwise read them as names or fail to parse them:
 ///
 /// - Export macros in class heads (`class LEVELDB_EXPORT Slice {`,
 ///   `class GTEST_API_ [[nodiscard]] Test : Base {`). The whole class reads as
@@ -49,6 +49,10 @@ pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
 ///   and the real return type as part of the declarator's qualifier, so
 ///   `N::f` is extracted as `SP::N::f` (sutra/553). See
 ///   [`leading_macro_spans`].
+/// - Macro calls at a declaration start with a bare operator argument
+///   (`GTEST_IMPL_CMP_HELPER_(LT, <)`), whose unclosed `<` can turn a whole
+///   namespace into one ERROR (sutra/555). See
+///   [`operator_argument_macro_span`].
 ///
 /// Blanking is length-preserving and ASCII-only, so the tree parsed from the
 /// result has the same byte offsets as the original, which keeps serving node
@@ -56,6 +60,9 @@ pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
 pub(super) fn blank_macros(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
+    // End of the last operator-argument macro call blanked, which ends a
+    // declaration although the original bytes there read `)`.
+    let mut call_end = None;
     let mut i = 0;
     while i < bytes.len() {
         if !is_ident_start(bytes[i]) || (i > 0 && is_ident_byte(bytes[i - 1])) {
@@ -67,13 +74,20 @@ pub(super) fn blank_macros(source: &str) -> Cow<'_, str> {
         if matches!(word, b"class" | b"struct" | b"union") {
             macro_spans_after_class_key(bytes, end, &mut spans);
         } else if is_macro_name(word)
+            && let Some(span) = operator_argument_macro_span(bytes, i, end, call_end)
+        {
+            call_end = Some(span.1);
+            spans.push(span);
+            i = span.1;
+            continue;
+        } else if is_macro_name(word)
             && let Some(span) = annotation_macro_span(bytes, i, end, spans.last().copied())
         {
             spans.push(span);
             i = span.1;
             continue;
         } else if is_macro_name(word)
-            && let Some(macros) = leading_macro_spans(bytes, i)
+            && let Some(macros) = leading_macro_spans(bytes, i, call_end)
         {
             i = macros
                 .last()
@@ -176,8 +190,12 @@ fn annotation_macro_span(
 /// is the type. That leaves `APICALL T f()` with a caps return type broken:
 /// it has the shape of `DWORD WINAPI f()`, where blanking the first word
 /// would make the calling convention the return type.
-fn leading_macro_spans(bytes: &[u8], start: usize) -> Option<Vec<(usize, usize)>> {
-    if in_directive_line(bytes, start) || !opens_declaration(bytes, start) {
+fn leading_macro_spans(
+    bytes: &[u8],
+    start: usize,
+    call_end: Option<usize>,
+) -> Option<Vec<(usize, usize)>> {
+    if in_directive_line(bytes, start) || !opens_declaration(bytes, start, call_end) {
         return None;
     }
     let mut macros = Vec::new();
@@ -203,13 +221,48 @@ fn leading_macro_spans(bytes: &[u8], start: usize) -> Option<Vec<(usize, usize)>
         .then_some(macros)
 }
 
+/// The span of the macro call `NAME(...)` whose name runs from `start` to
+/// `end`, when it opens a declaration and one of its arguments is a bare
+/// operator (`GTEST_IMPL_CMP_HELPER_(LT, <)`). No such call parses, and a `<`
+/// argument opens a template argument list that never closes; how far the
+/// resulting error spreads depends on the code around it, and in googletest
+/// `gtest.h` it took the whole enclosing namespace (sutra/555).
+fn operator_argument_macro_span(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    call_end: Option<usize>,
+) -> Option<(usize, usize)> {
+    let open = skip_ws(bytes, end);
+    if bytes.get(open) != Some(&b'(')
+        || in_directive_line(bytes, start)
+        || !opens_declaration(bytes, start, call_end)
+    {
+        return None;
+    }
+    let close = matching_close(bytes, open, b')', b"")?;
+    bytes[open + 1..close]
+        .split(|&b| b == b',')
+        .any(is_bare_operator)
+        .then_some((start, close + 1))
+}
+
+/// Whether a macro argument is only operator punctuation (`<`, `!=`).
+fn is_bare_operator(arg: &[u8]) -> bool {
+    let arg = arg.trim_ascii();
+    !arg.is_empty() && arg.iter().all(|b| b"<>=!+-*/%&|^~".contains(b))
+}
+
 /// Whether the token before `pos` ends a declaration or opens a scope, so a
 /// declaration may start at `pos`: file start, `;`, braces, `[[...]]`, or an
-/// access label's `:`.
-fn opens_declaration(bytes: &[u8], pos: usize) -> bool {
+/// access label's `:`, or the end of a blanked macro call (`call_end`).
+fn opens_declaration(bytes: &[u8], pos: usize, call_end: Option<usize>) -> bool {
     let Some(p) = prev_code_byte(bytes, pos) else {
         return true;
     };
+    if call_end == Some(p + 1) {
+        return true;
+    }
     match bytes[p] {
         b';' | b'{' | b'}' => true,
         b']' => p > 0 && bytes[p - 1] == b']',
@@ -2891,6 +2944,63 @@ int f(int x) {
             blank_macros("API [[deprecated]] Foo f();"),
             "    [[deprecated]] Foo f();"
         );
+    }
+
+    #[test]
+    fn operator_argument_macro_calls_do_not_swallow_the_namespace() {
+        // googletest gtest.h: the bare `<` reads as a template argument list
+        // that never closes, and with the leading GTEST_API_ macros blanked,
+        // error recovery turned the whole namespace into one ERROR (sutra/555).
+        let r = parse_cpp(concat!(
+            "namespace testing {\n",
+            "namespace internal {\n",
+            "GTEST_API_ AssertionResult CmpHelperEQ(const char* a);\n",
+            "// {ASSERT|EXPECT}_NE\n",
+            "GTEST_IMPL_CMP_HELPER_(NE, !=)\n",
+            "GTEST_IMPL_CMP_HELPER_(LT, <)\n",
+            "GTEST_IMPL_CMP_HELPER_(GT, >)\n",
+            "GTEST_API_ AssertionResult CmpHelperSTREQ(const char* s1);\n",
+            "}  // namespace internal\n",
+            "GTEST_API_ AssertionResult IsSubstring(const char* n);\n",
+            "class GTEST_API_ [[nodiscard]] Test {\n",
+            " public:\n",
+            "  void Run();\n",
+            "};\n",
+            "}  // namespace testing\n",
+        ));
+        for name in [
+            "testing::internal::CmpHelperEQ",
+            "testing::internal::CmpHelperSTREQ",
+            "testing::IsSubstring",
+            "testing::Test",
+            "testing::Test::Run",
+        ] {
+            sym(&r, name);
+        }
+    }
+
+    #[test]
+    fn blank_macros_operator_argument_calls() {
+        assert_eq!(blank_macros("F(LT, <)\nint x;"), "        \nint x;");
+        assert_eq!(blank_macros("int a; F(NE, !=);"), "int a;          ;");
+        assert_eq!(
+            blank_macros("F(NE, !=)\nF(LT, <)\nAPI Result f();"),
+            "         \n        \n    Result f();"
+        );
+        for src in [
+            "F(a, b);",
+            "TEST(A, B) {}",
+            "void f() { g(a < b, c); }",
+            "F(a, -1);",
+            "#define F(op) G(LT, <)",
+            "x = F(LT, <);",
+        ] {
+            assert!(
+                matches!(blank_macros(src), Cow::Borrowed(_)),
+                "rewrote {src:?}: {:?}",
+                blank_macros(src)
+            );
+        }
     }
 
     #[test]

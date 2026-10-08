@@ -422,7 +422,7 @@ copy-pasted.
 Macros, not C++ syntax, cause most parse errors on real code. Two
 byte-preserving rewrites run before tree-sitter sees the file.
 
-**`cpp::blank_macros`** (`grammar_source`, always applied) blanks three
+**`cpp::blank_macros`** (`grammar_source`, always applied) blanks four
 macro shapes:
 
 - export macros between `class` and the name (`class LEVELDB_EXPORT DB`,
@@ -433,7 +433,17 @@ macro shapes:
   real member;
 - object-like macros leading a declaration (`APICALL SP<T> N::f() {`,
   sutra/553), which read as the return type and folded the real one into the
-  qualifier (`SP::N::f`).
+  qualifier (`SP::N::f`);
+- macro calls at a declaration start with a bare operator argument
+  (`GTEST_IMPL_CMP_HELPER_(LT, <)`, sutra/555). The `<` opens a template
+  argument list that never closes, and how far that error spreads depends
+  on the code around it: once sutra/553 blanked the `GTEST_API_` macros
+  nearby, it swallowed all of `namespace testing` in gtest.h (379 → 0
+  symbols). A blanked call counts as a declaration boundary, so the macros
+  after it are still blanked.
+
+Blanking changes the error-recovery context of everything near it, so test a
+new rule on whole real files, not just snippets.
 
 Guards against over-blanking:
 
@@ -492,11 +502,11 @@ How to read it:
   `string`, `vector`, `push_back`, `ostream`, `printf`, and gtest's
   `EXPECT_EQ`/`ASSERT_TRUE` (see the next bullet). They aren't defined in the
   workspace, so binding them would be wrong.
-- **leveldb + third_party is degraded by a regression.** googletest's
-  `gtest.h` extracts 0 symbols at `cd3111d`; it extracted 379 before
-  sutra/553's leading-macro blanking (bisected, sutra/555). All 133 unpaired
-  definitions are in third_party, and gtest's macros go unresolved. Core
-  leveldb is unaffected.
+- **leveldb + third_party**: 50980 of 73459 refs resolved (69%), 28 unpaired
+  out-of-line definitions, all in third_party. sutra/553 briefly emptied
+  googletest's `gtest.h` (59% resolved, 133 unpaired) until sutra/555.
+  googlemock's `gmock-matchers-comparisons_test.cc` extracts 0 symbols for
+  an unrelated reason (it did before sutra/553 too).
 - **Unresolved quoted includes** are all outside the hand-written `-I` set:
   leveldb's are `gtest/gtest.h`, `benchmark/benchmark.h` (third_party
   include dirs) and the generated `port/port_config.h`; Hyprland's are
