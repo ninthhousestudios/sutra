@@ -544,10 +544,16 @@ extraction is not copy-pasted.
   - export macros between `class` and the name (`class LEVELDB_EXPORT DB`);
   - thread-safety annotations after declarators (`GUARDED_BY(mu_)`,
     `void Lock() EXCLUSIVE_LOCK_FUNCTION()`), which tree-sitter reads as the
-    declarator, so a method named after the macro replaces the real member.
+    declarator, so a method named after the macro replaces the real member;
+  - object-like macros leading a declaration (`APICALL SP<T> N::f() {`),
+    which read as the return type, so the real return type folds into the
+    qualifier (`SP::N::f`).
 
-  The C++ adapter blanks the first two before parsing
-  (`cpp::blank_macros`, sutra/545, sutra/548). The annotation rule needs a
+  The C++ adapter blanks these three before parsing
+  (`cpp::blank_macros`, sutra/545, sutra/548, sutra/553). A leading caps run
+  is blanked only when a whole `type declarator` follows it, so `HANDLE f()`
+  and `DWORD WINAPI f()` keep their caps return type, and `APICALL T f()`
+  with a caps return type stays unfixed (same shape as `DWORD WINAPI`). The annotation rule needs a
   real declarator before the macro, so statement macros (`if (x)
   CHECK(y);`), `Status OK(x);`, and K&R `f P((int))` wrappers are left
   alone. Its backward token scan skips comments and directive lines: without

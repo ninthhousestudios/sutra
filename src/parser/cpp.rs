@@ -44,6 +44,11 @@ pub fn parse(ctx: &ParseContext) -> Result<ParseResult> {
 ///   EXCLUSIVE_LOCK_FUNCTION() {`, `T x_ GUARDED_BY(mu_);`). The macro reads
 ///   as the declarator, so `Lock` and `x_` vanish and a method named after
 ///   the macro appears (sutra/548). See [`annotation_macro_span`].
+/// - Object-like macros leading a declaration (`APICALL SP<T> N::f() {`,
+///   `APICALL EXPORT std::string F() {`). The macro reads as the return type
+///   and the real return type as part of the declarator's qualifier, so
+///   `N::f` is extracted as `SP::N::f` (sutra/553). See
+///   [`leading_macro_spans`].
 ///
 /// Blanking is length-preserving and ASCII-only, so the tree parsed from the
 /// result has the same byte offsets as the original, which keeps serving node
@@ -66,6 +71,15 @@ pub(super) fn blank_macros(source: &str) -> Cow<'_, str> {
         {
             spans.push(span);
             i = span.1;
+            continue;
+        } else if is_macro_name(word)
+            && let Some(macros) = leading_macro_spans(bytes, i)
+        {
+            i = macros
+                .last()
+                .expect("invariant: the run starts with a macro")
+                .1;
+            spans.extend(macros);
             continue;
         }
         i = end;
@@ -145,9 +159,142 @@ fn annotation_macro_span(
     {
         return None;
     }
-    let end = matching_close(bytes, open)? + 1;
+    let end = matching_close(bytes, open, b')', b"")? + 1;
     (trails_declarator(bytes, name_start, previous) && opens_declarator_tail(bytes, end))
         .then_some((name_start, end))
+}
+
+/// The spans of the run of ALL_CAPS identifiers starting at `start` when it
+/// opens a declaration and a complete `type declarator` follows it, so the
+/// run can only be macros: `APICALL bool f(int)`, `APICALL EXPORT std::string
+/// F()`. `[[...]]` attributes may sit among them (`APICALL [[deprecated]] T
+/// f()`) and are kept, since tree-sitter parses them.
+///
+/// A caps word followed by `<` or `::` is a type (`SP<T>`, `NS::T`), and a
+/// caps run with only a declarator after it (`HANDLE f()`, `DWORD WINAPI
+/// f()`) or only a type (`FOO x = y;`) is left alone, since one of its words
+/// is the type. That leaves `APICALL T f()` with a caps return type broken:
+/// it has the shape of `DWORD WINAPI f()`, where blanking the first word
+/// would make the calling convention the return type.
+fn leading_macro_spans(bytes: &[u8], start: usize) -> Option<Vec<(usize, usize)>> {
+    if in_directive_line(bytes, start) || !opens_declaration(bytes, start) {
+        return None;
+    }
+    let mut macros = Vec::new();
+    let mut pos = start;
+    loop {
+        if bytes[pos..].starts_with(b"[[") {
+            pos = skip_ws(bytes, find(bytes, pos + 2, b"]]")? + 2);
+            continue;
+        }
+        if pos >= bytes.len() || !is_ident_start(bytes[pos]) {
+            break;
+        }
+        let e = ident_end(bytes, pos);
+        if !is_macro_name(&bytes[pos..e]) || names_type(bytes, e) {
+            break;
+        }
+        macros.push((pos, e));
+        pos = skip_ws(bytes, e);
+    }
+    let after = qualified_name_end(bytes, type_name_start(bytes, pos))
+        .and_then(|e| qualified_name_end(bytes, skip_type_suffix(bytes, e)))?;
+    (!macros.is_empty() && matches!(bytes.get(after), Some(b'(' | b';' | b'=' | b'[' | b',')))
+        .then_some(macros)
+}
+
+/// Whether the token before `pos` ends a declaration or opens a scope, so a
+/// declaration may start at `pos`: file start, `;`, braces, `[[...]]`, or an
+/// access label's `:`.
+fn opens_declaration(bytes: &[u8], pos: usize) -> bool {
+    let Some(p) = prev_code_byte(bytes, pos) else {
+        return true;
+    };
+    match bytes[p] {
+        b';' | b'{' | b'}' => true,
+        b']' => p > 0 && bytes[p - 1] == b']',
+        b':' => p == 0 || bytes[p - 1] != b':',
+        _ => false,
+    }
+}
+
+/// Whether the identifier ending at `end` is followed by `<` or `::`, making
+/// it a type or scope name rather than an object-like macro.
+fn names_type(bytes: &[u8], end: usize) -> bool {
+    let p = skip_ws(bytes, end);
+    bytes.get(p) == Some(&b'<') || bytes[p..].starts_with(b"::")
+}
+
+/// Position past the declaration specifiers (`static const`) at `pos`.
+fn type_name_start(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && is_ident_start(bytes[pos]) {
+        let e = ident_end(bytes, pos);
+        if !DECL_SPECIFIERS.contains(&&bytes[pos..e]) {
+            break;
+        }
+        pos = skip_ws(bytes, e);
+    }
+    pos
+}
+
+/// End (past trailing whitespace) of a possibly qualified, possibly
+/// templated name at `pos` (`std::string`, `SP<HOOK_CALLBACK_FN>`,
+/// `::a::B<int>::f`), or `None` when `pos` does not start one. Keywords,
+/// specifiers, and builtin types are not names, and a builtin type is read
+/// as a whole (`unsigned long`).
+fn qualified_name_end(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if bytes[pos..].starts_with(b"::") {
+        pos = skip_ws(bytes, pos + 2);
+    }
+    let first = ident_end(bytes, pos);
+    if first > pos && BUILTIN_TYPES.contains(&&bytes[pos..first]) {
+        while pos < bytes.len() && is_ident_start(bytes[pos]) {
+            let e = ident_end(bytes, pos);
+            if !BUILTIN_TYPES.contains(&&bytes[pos..e]) {
+                break;
+            }
+            pos = skip_ws(bytes, e);
+        }
+        return Some(pos);
+    }
+    loop {
+        if pos >= bytes.len() || !is_ident_start(bytes[pos]) {
+            return None;
+        }
+        let e = ident_end(bytes, pos);
+        let word = &bytes[pos..e];
+        if STATEMENT_KEYWORDS.contains(&word)
+            || DECL_SPECIFIERS.contains(&word)
+            || BUILTIN_TYPES.contains(&word)
+        {
+            return None;
+        }
+        pos = skip_ws(bytes, e);
+        if bytes.get(pos) == Some(&b'<') {
+            pos = skip_ws(bytes, matching_close(bytes, pos, b'>', b";{}")? + 1);
+        }
+        if !bytes[pos..].starts_with(b"::") {
+            return Some(pos);
+        }
+        pos = skip_ws(bytes, pos + 2);
+    }
+}
+
+/// Position past the cv-qualifiers, `*`, and `&` after a type.
+fn skip_type_suffix(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        match bytes.get(pos) {
+            Some(b'*' | b'&') => pos = skip_ws(bytes, pos + 1),
+            Some(&b) if is_ident_start(b) => {
+                let e = ident_end(bytes, pos);
+                if !matches!(&bytes[pos..e], b"const" | b"volatile") {
+                    return pos;
+                }
+                pos = skip_ws(bytes, e);
+            }
+            _ => return pos,
+        }
+    }
 }
 
 /// Specifiers that may sit between a parameter list and an annotation macro.
@@ -413,19 +560,21 @@ fn ident_before(bytes: &[u8], end: usize) -> Option<usize> {
     (start < end && is_ident_start(bytes[start])).then_some(start)
 }
 
-/// Index of the `)` closing the `(` at `open`.
-fn matching_close(bytes: &[u8], open: usize) -> Option<usize> {
+/// Index of the `close` byte matching the opening byte at `open` (`(` or a
+/// template's `<`), or `None` if a byte in `stops` comes first.
+fn matching_close(bytes: &[u8], open: usize, close: u8, stops: &[u8]) -> Option<usize> {
+    let opener = bytes[open];
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(open) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+        if b == opener {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
-            _ => {}
+        } else if stops.contains(&b) {
+            return None;
         }
     }
     None
@@ -2674,6 +2823,73 @@ int f(int x) {
         assert_eq!(
             blank_macros("int a_ GUARDED_BY(m);"),
             "int a_              ;"
+        );
+    }
+
+    #[test]
+    fn leading_macros_before_return_type() {
+        let r = parse_cpp(concat!(
+            "#define APICALL extern \"C\"\n",
+            "namespace HyprlandAPI {\n",
+            "  APICALL CFunctionHook* createFunctionHook(int a);\n",
+            "  APICALL bool unload(int a);\n",
+            "}\n",
+            "APICALL SP<HOOK_CALLBACK_FN> HyprlandAPI::registerCallbackDynamic(int a) {}\n",
+            "APICALL std::string HyprlandAPI::invokeHyprctlCommand(int a) {}\n",
+            "APICALL const char* const HyprlandAPI::name() {}\n",
+            "APICALL EXPORT std::string PLUGIN_API_VERSION() {}\n",
+            "namespace HyprlandAPI {\n",
+            "  APICALL [[deprecated]] Hyprlang::CConfigValue* getConfigValue(int h);\n",
+            "  APICALL [[deprecated]] [[nodiscard]] SP<FN> registerCallbackDynamic(int h);\n",
+            "}\n",
+            "class C {\n",
+            " public:\n",
+            "  Q_INVOKABLE unsigned long count();\n",
+            "};\n",
+        ));
+        for name in [
+            "HyprlandAPI::createFunctionHook",
+            "HyprlandAPI::unload",
+            "HyprlandAPI::registerCallbackDynamic",
+            "HyprlandAPI::invokeHyprctlCommand",
+            "HyprlandAPI::name",
+            "PLUGIN_API_VERSION",
+            "C::count",
+            "HyprlandAPI::getConfigValue",
+            "HyprlandAPI::registerCallbackDynamic",
+        ] {
+            sym(&r, name);
+        }
+    }
+
+    #[test]
+    fn blank_macros_leaves_caps_types_alone() {
+        for src in [
+            "HANDLE CreateFoo(int a);",
+            "DWORD WINAPI Thread(void* p) {}",
+            "void f() { FOO x = y; }",
+            "SP<T> make(int a);",
+            "NS::T NS::f() {}",
+            "void f() { Q_EMIT changed(x); }",
+            "int x = a ? b : FOO;",
+            "#define APICALL EXPORT int f(int);",
+            "f(A, B c(d));",
+            "API T f();",
+            "LRESULT CALLBACK WndProc(HWND h);",
+        ] {
+            assert!(
+                matches!(blank_macros(src), Cow::Borrowed(_)),
+                "rewrote {src:?}: {:?}",
+                blank_macros(src)
+            );
+        }
+        assert_eq!(
+            blank_macros("API EXPORT std::string f();"),
+            "           std::string f();"
+        );
+        assert_eq!(
+            blank_macros("API [[deprecated]] Foo f();"),
+            "    [[deprecated]] Foo f();"
         );
     }
 
