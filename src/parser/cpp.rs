@@ -564,6 +564,10 @@ fn collect_node(node: Node, src: &[u8], file_path: &str, out: &mut Vec<Extracted
         // bound plays; it is not a type, so TypeAlias would misdescribe it.
         "concept_definition" => out.extend(extract_named_decl(node, src, SymbolKind::Trait)),
         "function_definition" => collect_function(node, src, file_path, out),
+        "declaration" => {
+            c::collect_symbol(node, src, file_path, Dialect::Cpp, out);
+            collect_prototypes(node, src, file_path, out);
+        }
         "template_declaration" => collect_template(node, src, out, |inner, out| {
             collect_node(inner, src, file_path, out)
         }),
@@ -602,6 +606,24 @@ fn collect_function(node: Node, src: &[u8], file_path: &str, out: &mut Vec<Extra
             ));
         }
         _ => c::collect_symbol(node, src, file_path, Dialect::Cpp, out),
+    }
+}
+
+/// The function prototypes of a namespace-scope declaration, as
+/// `declaration_only` symbols the way in-class declarations are, so an
+/// out-of-line definition in another file pairs with its header prototype by
+/// name (sutra/552). The C path skips them: in C a prototype would be a
+/// second symbol for every function with nothing to pair it with.
+fn collect_prototypes(node: Node, src: &[u8], file_path: &str, out: &mut Vec<ExtractedSymbol>) {
+    for declarator in c::field_children(node, "declarator") {
+        if !is_function_like(declarator) {
+            continue;
+        }
+        if let Some(name) = callable_name(declarator, src) {
+            out.push(extract_callable(
+                node, declarator, name, src, file_path, false,
+            ));
+        }
     }
 }
 
@@ -3440,5 +3462,49 @@ int f(int x) {
         assert_eq!(sym(&r, "hidden").flags & FLAG_FFI_ENTRY, 0);
         assert_eq!(sym(&r, "cxx").flags & FLAG_FFI_ENTRY, 0);
         assert_eq!(sym(&r, "plain").flags & FLAG_FFI_ENTRY, 0);
+    }
+
+    #[test]
+    fn namespace_scope_prototypes_are_declaration_only() {
+        let r = parse_cpp(
+            "namespace Config::Actions {\n\
+             ActionResult focus(PHLWINDOW window);\n\
+             static int hidden();\n\
+             int a(), b = 2;\n\
+             template<class T> T pick(T t);\n\
+             }\n\
+             extern int g;\n\
+             void top();",
+        );
+        let focus = sym(&r, "Config::Actions::focus");
+        assert_eq!(focus.kind, SymbolKind::Function);
+        assert_eq!(focus.visibility.as_deref(), Some("pub"));
+        assert_eq!(focus.cyclomatic, None);
+        assert_eq!(
+            focus.signature.as_deref(),
+            Some("ActionResult focus(PHLWINDOW window)")
+        );
+        let attrs = sym_attrs(focus);
+        assert_eq!(attrs.get("declaration_only"), Some(&true.into()));
+        assert_eq!(attrs.get("out_of_line"), None);
+        assert_eq!(
+            sym(&r, "Config::Actions::hidden").visibility.as_deref(),
+            Some("private")
+        );
+        assert_eq!(sym(&r, "Config::Actions::a").kind, SymbolKind::Function);
+        assert_eq!(sym(&r, "Config::Actions::b").kind, SymbolKind::Static);
+        let pick = sym_attrs(sym(&r, "Config::Actions::pick"));
+        assert_eq!(pick.get("template_params"), Some(&"<class T>".into()));
+        assert_eq!(pick.get("declaration_only"), Some(&true.into()));
+        assert_eq!(sym(&r, "top").kind, SymbolKind::Function);
+        assert!(flat(&r).iter().all(|s| s.short_name != "g"));
+    }
+
+    #[test]
+    fn extern_c_prototype_is_ffi_entry() {
+        let r = parse_cpp("extern \"C\" int api(void);");
+        let api = sym(&r, "api");
+        assert_ne!(api.flags & FLAG_FFI_ENTRY, 0);
+        assert_eq!(sym_attrs(api).get("declaration_only"), Some(&true.into()));
     }
 }
