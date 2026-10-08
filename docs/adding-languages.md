@@ -1,298 +1,157 @@
 # Adding language support to sutra
 
-Sketch for adding C and Python adapters. Covers what exists, what each
-language needs, and where the hard parts are.
+## Current state
 
-## Current adapter interface
-
-Every language implements the `LanguageAdapter` trait
+Seven adapters ship, all registered in `default_registry()`
 (`src/parser/adapter.rs`):
 
+| Id | Extensions | Grammar crate | Boundary | Import resolver |
+|---|---|---|---|---|
+| `rust` | `rs` | tree-sitter-rust | Strong | `src/rust_imports.rs` |
+| `dart` | `dart` | tree-sitter-dart | Moderate | `src/dart_packages.rs` |
+| `c` | `c`, `h` | tree-sitter-c | Weak | `src/c_imports.rs` |
+| `cpp` | `cc`, `cpp`, `cxx`, `c++`, `hpp`, `hh`, `hxx`, `h++`, `ipp`, `tpp`, `inl` (+ `h`, `c` by routing) | tree-sitter-cpp | Weak | `src/c_imports.rs` (shared with C) |
+| `python` | `py` (`pyi` pattern-only) | tree-sitter-python | Weak | `src/python_imports.rs` |
+| `javascript` | `js`, `jsx`, `mjs`, `cjs` | tree-sitter-javascript | Moderate | `src/js_imports.rs` |
+| `typescript` | `ts`, `tsx`, `mts`, `cts` | tree-sitter-typescript (TSX) | Moderate | `src/js_imports.rs` + `src/tsconfig.rs` |
+
+`.h` and `.c` are shared between C and C++; see
+[Routing shared extensions](#routing-shared-extensions-h-c).
+
+Everything above Layer 0 — constraints (DD), similarity (HRR), components,
+review — is language-agnostic *in principle*. In practice every language
+added so far needed post-hoc fixes at sites the old version of this guide
+didn't list (sutra/119, /261, /280, /295, /526, /535). The
+[integration checklist](#integration-checklist) is that list. Work through
+it in full; don't stop at "parser + registration".
+
+## Adapter interface
+
+Every language implements `LanguageAdapter` (`src/parser/adapter.rs`):
+
 ```
-language_id()           → &str              // "rust", "dart"
-extensions()            → &[&str]           // &[".rs"], &[".dart"]
-grammar()               → tree_sitter::Language
-parse(ctx)              → ParseResult       // symbols, refs, imports
-module_boundary_hints() → ModuleBoundaryStrength
+language_id()                  → &str               // "rust", "cpp"
+extensions()                   → &[&str]            // indexed extensions
+pattern_extensions()           → &[&str]            // superset; extras are forbidden_pattern-only (.pyi)
+grammar()                      → tree_sitter::Language
+grammar_source(src)            → Cow<str>           // byte-preserving rewrite before parsing (C++ macro blanking)
+fallback_grammar_source(src)   → Option<String>     // second attempt when the first parse has errors (C/C++ #if blanking)
+parse(ctx)                     → ParseResult        // symbols, refs, imports
+test_line_ranges(ctx)          → Vec<(u32, u32)>    // test-only spans inside a production file
+is_test_path(path)             → bool               // whole-file test convention
+module_boundary_hints()        → ModuleBoundaryStrength
 ```
 
-`parse()` returns `ParseResult` containing:
-- `Vec<ExtractedSymbol>` — definitions with kind, qualified name, visibility,
-  signature, docstring, complexity metrics, language_attrs JSON, flags
-- `Vec<ExtractedRef>` — identifier references with context_kind classification
-- `Vec<ExtractedImport>` — import edges (raw path strings, resolved later)
+`parse()` returns `ParseResult`:
+- `Vec<ExtractedSymbol>`: definitions with kind, qualified name,
+  visibility, signature, docstring, complexity metrics, `language_attrs` JSON
+  and flags.
+- `Vec<ExtractedRef>`: identifier references with a `context_kind`.
+- `Vec<ExtractedImport>`: raw import strings, resolved later.
 
-**Variable/constant extraction:** Top-level and class-level variable/constant
-declarations must be indexed. Map immutable bindings (`const`, `final`,
-`readonly`) to `SymbolKind::Const` and mutable bindings to
-`SymbolKind::Static`. Without this, `sutra_lookup` can't find module-level
-configuration, constants, or global state.
+**Variable/constant extraction.** Index top-level and class-level bindings:
+immutable (`const`, `final`, `readonly`) → `SymbolKind::Const`, mutable →
+`SymbolKind::Static`. Otherwise `sutra_lookup` can't find module-level
+configuration or global state.
 
-Everything above Layer 0 — constraints (DD), similarity
-(HRR), components, review — is language-agnostic.
-A new language needs three things: a parser module, an adapter registration
-in `default_registry()`, and an **import resolver** (see below).
+**The test hooks are opt-in.** `test_line_ranges` and `is_test_path` default
+to "nothing is test". A language that skips them gets its tests counted as
+production code by every `forbidden_pattern` rule (sutra/295).
 
-### Required: import resolver module
+## Integration checklist
 
-The parser emits `Vec<ExtractedImport>` with raw path strings. These land
-in the `imports` table with `resolved_file_id = NULL`. Without a resolver
-that populates `resolved_file_id`, the DD constraint engine sees zero
-import edges — every `forbidden_dep` and `boundary` constraint is dormant,
-`sutra_deps` returns nothing, and PageRank has no import graph.
+Each row is a site a new adapter must touch, the failure if it doesn't, and
+the incident that put it here. "Registry-derived" means the site reads the
+registry and needs nothing new, but has a pinned test that does.
 
-Each language needs a resolver module wired into `post_parse_sequence`
-(`src/pipeline.rs`):
+| # | Site | File | Without it | Incident |
+|---|---|---|---|---|
+| 1 | Grammar dependency | `Cargo.toml` | — | — |
+| 2 | Parser module | `src/parser/{lang}.rs`, `pub mod` in `src/parser/mod.rs` | — | — |
+| 3 | Adapter struct + registration | `src/parser/adapter.rs`: `impl LanguageAdapter`, `default_registry()` | Files are never walked. | — |
+| 4 | Complexity arms | `src/parser/complexity.rs` (`classify_cognitive`, cyclomatic walk) | Every function reports complexity 0. The hotspot, refactor-target and similarity weighting all go silent. | — |
+| 5 | Test scope | `is_test_path` and, if the language marks tests inline, `test_line_ranges` on the adapter | `forbidden_pattern` rules fire on test files. | sutra/295 |
+| 6 | Import resolver | `src/{lang}_imports.rs`, `Db::unresolved_{lang}_imports` in `src/db/mod.rs`, called from `resolve_references` in `src/pipeline.rs`, `pub mod` in `src/lib.rs` | Zero import edges: `sutra_deps` is empty, PageRank has no import graph, and every `forbidden_dep`/`boundary` constraint is dormant. Fails silently. | sutra/119 |
+| 7 | Resolver language gates | `src/resolver.rs`: `lang == ...` arms in `resolve_single` (receiver-call kind filter, constructor skipping, qualified-path binding) and `is_std_method_name` (`RUST_STD_METHODS`, `CPP_STD_METHODS`) | Refs resolve by bare name only. Receiver calls bind free functions, and `x.size()` binds a workspace `size`. | sutra/513, /534, /547 |
+| 8 | Language aliases | `LANGUAGE_ID_ALIASES` in `src/parser/adapter.rs` (applied by `workspace::canonical_languages` at CLI add, MCP register and workspaces.toml load) | A workspace declared with an alias (`c++`) matches no adapter and indexes nothing, with no error. | sutra/535 |
+| 9 | Lessons language tags | `LANGUAGE_ALIASES` in `src/lessons.rs`. `KNOWN_LANGUAGES` is registry-derived. | A lesson tagged with one spelling is filtered out of a workspace using the other. | sutra/280 |
+| 10 | Path → language | Registry-derived via `adapter::language_for_path` and `LanguageRegistry::language_for_path`. Never add a literal ext→language table. Pinned test: `language_for_path_covers_every_registered_adapter` (`adapter.rs`). | Three literal tables drifted before: the lessons filter, the guard's `parse_proposed`, and `symbol_diff`, which silently reported no changes for C/Python and later JS/TS. | sutra/261, /280, /283, /526 |
+| 11 | `symbol_diff` | `diff_file` / `diff_files` in `src/tools/symbol_diff.rs` take the registry. Nothing new, as long as #10 holds. | — | sutra/261, /526, /532 |
+| 12 | Boundary multiplier | `module_boundary_hints()`. Pinned test in `adapter.rs` asserts every language's multiplier. | Component scoring treats the language as Weak by default. | — |
+| 13 | Pattern rules | Registry-derived via `adapter_for_pattern_path`. Pinned test: `remaining_languages_exclude_test_paths` (`src/constraints/patterns.rs`); add a `Case` with a language-only query, a production path and test paths that must be excluded. | — | sutra/295 |
+| 14 | Lessons round trip | Test in `src/tools/remember.rs` (see `cpp_file_lesson_round_trips_through_cxx_canonical_tag`): a lesson anchored to a file of the language surfaces in that language's workspace and not in a neighbour's. | — | sutra/280, /535 |
+| 15 | Shared extensions | `SHARED_EXTENSIONS` in `adapter.rs`, only if the new grammar also parses an extension another adapter owns. See the C++ section for the routing rule and its reparse contract. | Last registration wins `ext_map`, and the other language loses the extension. | sutra/532 |
+| 16 | Parser stamp | Automatic: `build.rs` hashes `src/parser/` and `src/resolver.rs` into `SUTRA_PARSER_STAMP`. Only matters if extraction logic lives elsewhere. | Unchanged files keep stale symbols after an extractor change. | sutra/364 |
+| 17 | Contract tests | `tests/parse_{lang}_test.rs` through the public `parse_file`: smoke parse, every symbol kind, visibility, refs by context kind, imports, complexity, flags, registration. Plus a pipeline fixture asserting non-zero import edges. | — | sutra/536 |
+| 18 | README | Languages list in `README.md`. | — | — |
 
-| Language | Module | Key logic |
+Two things the checklist cannot catch:
+
+- **Flag bits are not uniform.** `FLAG_TEST` (0x01) means test everywhere.
+  0x02 is `cfg(test)` only in Rust and Dart; TypeScript uses it for
+  `override`. Read it through `parser::flags_mark_test(flags, language)`,
+  never bare.
+- **Dogfood on a real codebase before calling it done.** Every C++ defect
+  after the parser phase (sutra/545–554) was found that way, not by unit
+  tests.
+
+### Deliberately language-gated sites
+
+These match on language literals and don't include C, C++, Python or JS/TS.
+That's by design: each needs language-specific work that has not been
+justified yet. Don't "fix" them by adding a language to the `matches!`; each
+needs real per-language logic first.
+
+| Site | Languages | Why it is gated |
 |---|---|---|
-| Rust | `src/rust_imports.rs` | `crate::`, `super::`, `self::` + workspace layout |
-| Dart | `src/dart_packages.rs` | `package:` URIs via pubspec + relative `.dart` paths |
-| C | `src/c_imports.rs` | Quoted includes (relative → root → `-I` paths), `<...>` left unresolved |
+| `import_edges::content_import_edges`, called from `guard::extract_proposed_imports` | rust, dart | Content-based edges for not-yet-written files. Other languages fall back to the file's indexed edges. |
+| `constraints/external.rs` `external_crate_of_import` | rust, dart | Other languages return `None`, so `external` rules never fire for them. C/C++ `#include <...>` has no package name to report. |
+| `similarity/diff.rs` `fn_kinds_for_language` | rust, dart | Shape-diff node kinds were only back-tested on these two. |
+| `parser/literals.rs` `indexed_language` | rust, dart | String-literal indexing. |
+| `tools/dup_exists.rs` `TREE_BODY_LANGUAGES` | python | Tree-body duplicate matching. |
+| `tools/sibling_pattern.rs` `supported` | rust, dart | Its stoplist is Rust/Dart only. |
+| `parser/mod.rs` `flags_mark_test` (the 0x02 bit) | rust, dart | See flag bits above. |
+| `guard.rs` `extract_proposed_imports` workspace layout | rust | Cargo workspace layout only. |
+| `tools/orphans.rs` unreferenced-variable exemption | dart | Works around the Dart adapter not emitting public-variable reads (sutra/497). |
 
-The pattern:
-1. Add `Db::unresolved_{lang}_imports()` — `SELECT ... WHERE resolved_file_id IS NULL AND language = '{lang}'`
-2. Create `src/{lang}_imports.rs` with `resolve_{lang}_imports(db, workspace_root) -> Result<usize>`
-3. Build `path_to_id` / `id_to_path` lookups from `db.all_files()`
-4. Resolve each import using language-specific rules, collect `(import_id, target_file_id)` pairs
-5. Call `db.batch_update_import_resolved_file_ids(&updates)`
-6. Wire into `post_parse_sequence` after the existing resolvers
-7. Add `pub mod {lang}_imports` to `src/lib.rs`
+## C (as built)
 
-This was missed for both Rust and Dart initially (sutra/119) — discovered
-when `sutra_deps` returned zero edges despite imports being parsed
-correctly. The parser alone is not enough; the resolver is load-bearing.
+`src/parser/c.rs`, `src/c_imports.rs`.
 
-### Complexity metrics
+- **Kinds**: `function_definition` → Function, `struct_specifier` /
+  `enum_specifier` with body → Struct / Enum, `type_definition` → TypeAlias,
+  `preproc_function_def` → Macro, `preproc_def` and top-level variables →
+  Const. Prototypes are **not** symbols. Every function would otherwise
+  appear twice, with nothing to pair the two.
+- **Names**: no namespaces. The short name is the qualified name, and the
+  file path disambiguates `static` functions.
+- **Visibility**: `static` → private, else pub.
+- **Preprocessor**: `#if`/`#ifdef` blocks are descended into (sutra/541), so
+  every branch's symbols are indexed unconditionally. When a parse has
+  errors, a second parse with conditional directives blanked is tried
+  (sutra/551; see the C++ risks).
+- **Includes**: quoted includes resolve relative to the includer, then the
+  workspace root, then `-I`/`-isystem` dirs from a `compile_commands.json`
+  at the workspace root. `<...>` includes stay unresolved externals.
+  `unresolved_include_imports` covers both C and C++ (sutra/533).
+- **Tests**: `*_test.c`, `test_*.c`, `test/`/`tests/` dirs.
 
-`src/parser/complexity.rs` computes cyclomatic, cognitive, and max nesting
-depth from tree-sitter AST nodes. It dispatches on a `lang: &str` parameter.
-Adding a language requires adding branches to `classify_cognitive` and
-`walk_cyclomatic` for that language's control flow node kinds.
+## Python (as built)
 
-## C
+`src/parser/python.rs`, `src/python_imports.rs`.
 
-### Parser (src/parser/c.rs)
-
-**Grammar:** `tree-sitter-c` — mature, well-maintained.
-
-**Symbol kinds:**
-
-| tree-sitter node | SymbolKind | Notes |
-|---|---|---|
-| function_definition | Function | |
-| declaration (function pointer typedef) | Function | Heuristic needed |
-| struct_specifier (with body) | Struct | |
-| enum_specifier (with body) | Enum | |
-| type_definition | TypeAlias | `typedef` |
-| preproc_function_def | Macro | `#define FOO(x)` |
-| preproc_def | Const | `#define FOO 42` |
-| declaration (global variable) | Const | Top-level non-function decls |
-
-**Qualified names:** C has no namespaces. Use `short_name` directly. For
-static functions in different files, the file path disambiguates (already
-handled by sutra's `file_path::symbol_name` convention).
-
-**Visibility:** `static` → private, everything else → pub. Simpler than
-Rust's `pub`/`pub(crate)`/private but the same field.
-
-**References:** Identifier nodes that aren't definition names. Same walk
-pattern as Rust/Dart. `classify_ref_context` needs C-specific parent node
-mappings:
-- `call_expression` → Call
-- `field_expression` → FieldAccess
-- `type_identifier` in parameter/return → TypeUse
-- `struct_specifier` in initializer → Construction
-
-**Imports — the hard part:**
-
-`#include` directives map to import edges, but the resolution is
-non-trivial:
-
-- `#include "foo.h"` — relative to the including file. Sutra can resolve
-  these directly (check sibling/parent directories). This covers most
-  project-internal includes.
-- `#include <stdio.h>` — system header search path. These are external
-  dependencies; sutra should record them as unresolved external imports
-  (similar to how Rust handles `use std::*` — the edge exists but points
-  outside the workspace).
-- `#include "path/to/foo.h"` — project-relative. Usually resolvable if
-  sutra knows the project root, which it does.
-
-**Implemented** (`src/c_imports.rs`): Resolve in order: relative to
-includer → project root → `-I`/`-isystem` paths from
-`compile_commands.json`. System includes (`<...>`) become unresolved
-external edges. See sutra/185 for planned per-TU scoping of
-compile_commands include paths.
-
-**Signatures:** `return_type function_name(param_type param, ...)`. Extract
-from the function_definition's declarator and type nodes.
-
-**Docstrings:** `/* ... */` or `/** ... */` comments preceding definitions.
-Same heuristic as Rust (walk preceding siblings for comment nodes).
-
-**Flags:** No standard test framework annotation. Heuristics:
-- Files matching `*_test.c`, `test_*.c`, `tests/*.c` → test file flag
-- Functions named `test_*` in test files → test flag
-- `__attribute__((constructor))`, `__attribute__((visibility("default")))` →
-  FFI entry flag
-
-**Complexity:** Add `"c"` branches to `classify_cognitive`:
-- Flow breaks: `if_statement`, `for_statement`, `while_statement`,
-  `do_statement`, `case_statement`, `goto_statement`
-- Nesting: `if_statement`, `for_statement`, `while_statement`,
-  `do_statement` (not `switch_statement`, matching Rust's `match` treatment)
-- Logical operators: `&&`, `||` in binary_expression
-
-### Module boundary strength
-
-`Weak` — C has no module system. Files are compilation units with no
-enforced boundaries. Header files create implicit interfaces but there's no
-language-level encapsulation beyond `static`.
-
-### Estimated effort
-
-| Work | Days |
-|---|---|
-| Parser (symbols, refs, signatures, docstrings) | 2 |
-| Import resolution (relative + project-root) | 1 |
-| Complexity branches | 0.5 |
-| Flags (test/FFI heuristics) | 0.5 |
-| **Total** | **4** |
-
-### Risks
-
-- **Header-only libraries:** Projects that use headers extensively for
-  inline code would have symbols extracted from `.h` files but the import
-  graph might create duplicate edges. Need to decide: index `.h` files as
-  peers, or only index `.c` files?
-- **Preprocessor:** tree-sitter-c parses pre-preprocessor source. Macro
-  expansions aren't visible. `#ifdef` blocks are parsed as nodes, not
-  evaluated. This means some symbols exist conditionally — sutra would
-  report them all unconditionally. This is probably fine (same as Rust
-  with `#[cfg]` which sutra handles by flagging, not omitting).
-- **Forward declarations:** A function declared in a header and defined in
-  a `.c` file produces two nodes. Sutra should deduplicate by qualified
-  name within a workspace, preferring the definition.
-
-## Python
-
-### Parser (src/parser/python.rs)
-
-**Grammar:** `tree-sitter-python` — mature, well-maintained.
-
-**Symbol kinds:**
-
-| tree-sitter node | SymbolKind | Notes |
-|---|---|---|
-| function_definition | Function | Top-level |
-| function_definition (inside class) | Method | Check parent |
-| class_definition | Struct | Reuse Struct kind for classes |
-| decorated_definition | (unwrap) | Extract inner function/class |
-| global_statement / assignment | Const | Module-level assignments |
-
-No enum kind in Python (enum.Enum is a class). Type aliases (`TypeAlias`
-from Python 3.12, or `X = TypeVar(...)`) could be detected but aren't
-critical.
-
-**Qualified names:** `module.ClassName.method_name`. Python's nesting is
-straightforward — class bodies and nested functions create scope. Same
-`name_context` stack approach as Rust/Dart.
-
-**Visibility:** `_name` → private, `__name` → private (name-mangled),
-everything else → pub. Convention-based, like Dart.
-
-**References — the fuzzy part:**
-
-Python references are inherently less precise than Rust's:
-- `foo.bar()` — without type info, we don't know what `foo` is. Sutra can
-  still record `bar` as a reference and attempt name-based resolution
-  (same as it does for Rust/Dart, just with lower confidence).
-- `getattr(obj, "method")` — invisible to static analysis. Accept the gap.
-- `*args`, `**kwargs` forwarding — calls through these are invisible.
-
-**Proposed approach:** Same walk pattern as Rust/Dart. Record identifier
-references, classify by parent context. Accept that call graph edges will
-be noisier. The existing resolver already handles partial resolution
-gracefully (unresolved refs are reported honestly).
-
-`classify_ref_context` for Python:
-- `call` node → Call
-- `attribute` node → FieldAccess
-- `type` annotation → TypeUse
-- `argument_list` of class instantiation → Construction
-
-**Imports:**
-
-Python imports are well-structured in tree-sitter:
-- `import foo` → `import_statement` with module name
-- `from foo import bar` → `import_from_statement` with module + name
-- `from . import bar` → relative import with level dots
-- `from ..foo import bar` → relative import with depth
-
-Resolution: relative imports resolve against the package root (look for
-`__init__.py` to find package boundaries). Absolute imports of project
-modules resolve by mapping dotted paths to file paths
-(`foo.bar` → `foo/bar.py` or `foo/bar/__init__.py`). External packages
-(anything not in the workspace) become unresolved external edges.
-
-**Signatures:** `def name(param: Type, ...) -> ReturnType`. Python's
-optional type hints map to signature strings naturally. Functions without
-hints get a signature with just parameter names.
-
-**Docstrings:** First expression statement in a function/class body, if
-it's a string literal. Well-defined convention, easy to extract.
-
-**Flags:**
-- Functions named `test_*` → test flag
-- Files matching `test_*.py`, `*_test.py`, `tests/*.py` → test file
-- `@pytest.fixture` decorator → test infrastructure
-- Classes inheriting `unittest.TestCase` → test class
-- Functions with `@app.route` or similar framework decorators → entry point
-
-**Complexity:** Add `"python"` branches to `classify_cognitive`:
-- Flow breaks: `if_statement`, `for_statement`, `while_statement`,
-  `try_statement`, `except_clause`, `with_statement`
-- Nesting: `if_statement`, `for_statement`, `while_statement`,
-  `try_statement`, `with_statement`
-- Logical operators: `and`, `or` (keyword operators, not symbols)
-- List/dict/set comprehensions: `list_comprehension`,
-  `dictionary_comprehension`, `set_comprehension` — increment cognitive
-  (they add mental load) but don't increment nesting
-
-### Module boundary strength
-
-`Weak` — Python has real modules but no visibility enforcement beyond the
-`_` naming convention. Anything can import anything. The `__all__` list is
-advisory.
-
-### Estimated effort
-
-| Work | Days |
-|---|---|
-| Parser (symbols, refs, signatures, docstrings) | 2.5 |
-| Import resolution (relative + absolute project) | 1 |
-| Complexity branches | 0.5 |
-| Flags (pytest/unittest detection) | 0.5 |
-| **Total** | **4.5** |
-
-### Risks
-
-- **Call graph noise:** Name-based reference resolution will produce false
-  positives. `bar()` in one module matching `def bar()` in an unrelated
-  module. The existing resolver's confidence/distance scoring helps, but
-  Python will have more unresolved and misresolved references than Rust.
-  Blast radius and impact numbers will be directionally correct but noisy.
-- **Dynamic imports:** `importlib.import_module("foo")`, `__import__("foo")`
-  are invisible. Accept the gap — these are uncommon in well-structured
-  code.
-- **Metaclasses and descriptors:** `__init_subclass__`, `__set_name__`,
-  custom descriptors create implicit call edges. Accept the gap.
-- **Monorepo package resolution:** Projects with multiple packages
-  (namespace packages, src layouts) need the package root to be
-  discoverable. Heuristic: look for `pyproject.toml`, `setup.py`,
-  `setup.cfg` to find package boundaries. Could also accept a
-  config hint in `.sutra/rules.toml`.
+- **Kinds**: functions, methods, classes (Struct), `decorated_definition`
+  unwrapped, module-level assignments as Const/Static.
+- **Visibility**: a leading `_` means private.
+- **Resolution**: name-based. A `Call` that binds nothing is retried as a
+  `Construction`, so `Foo()` binds class `Foo` (shared with C++, the
+  `python | cpp` arm in `resolver.rs`). `getattr`, `*args` forwarding and
+  dynamic imports are invisible; accept the noise.
+- **Imports**: relative imports resolve against the package root, and
+  absolute dotted paths map to `foo/bar.py` or `foo/bar/__init__.py`.
+  Packages outside the workspace stay unresolved.
+- **Stubs**: `.pyi` is pattern-only (`pattern_extensions`). Indexing it would
+  double every symbol its `.py` sibling declares (sutra/275).
 
 ## C++
 
@@ -301,15 +160,17 @@ sutra/538 (leveldb, Hyprland, udis86, kala-reverse).
 
 ### Language id
 
-`cpp`. `sutra workspaces add` also accepts `c++` and `cxx` as aliases.
-`lessons.rs` already canonicalizes `cpp`/`c++` on both stored tags and
-workspace languages, so lesson filtering is spelling-independent.
+`cpp`. Workspace languages also accept `c++` and `cxx`, which are
+canonicalized to `cpp` on CLI add, MCP register and workspaces.toml load
+(`LANGUAGE_ID_ALIASES`). Lessons canonicalize the other way: `cpp` and `cxx`
+fold onto `c++` (`lessons.rs` `LANGUAGE_ALIASES`), applied to both stored
+tags and workspace languages, so lesson filtering doesn't depend on spelling.
 
 ### Extensions
 
 cpp owns `cc`, `cpp`, `cxx`, `c++`, `hpp`, `hh`, `hxx`, `h++`, `ipp`, `tpp`,
-`inl`. C++20 module units (`cppm`, `ixx`) are not indexed. `.h` and `.c` are
-shared with the C adapter; see the next section.
+`inl` (`cpp::EXTENSIONS`). C++20 module units (`cppm`, `ixx`) are not
+indexed. `.h` and `.c` are shared with the C adapter; see the next section.
 
 ### Routing shared extensions (`.h`, `.c`)
 
@@ -384,18 +245,33 @@ incremental and the full parse therefore re-extract it.
   `language_attrs.declaration_only: true`. Complexity, similarity and the
   shape diff skip it; otherwise every method would appear twice, once at
   complexity 0.
+- **Namespace-scope prototypes** (`int f(int);` in a header) → `Function`
+  with `declaration_only: true`, qualified with the enclosing namespaces
+  (sutra/552). This covers templates and `extern "C"` blocks, where a
+  prototype gets `FLAG_FFI_ENTRY`. C doesn't do this (see above): C has no
+  qualified definitions to pair them with.
 - **Out-of-line definitions** (`void Foo::bar() {}`) → `Method` with the same
   qualified name `Foo::bar`, and `language_attrs.out_of_line: true`.
   Template arguments in the qualifier are dropped (`Foo<T>::bar` →
   `Foo::bar`). When the class is defined in the same file, the definition
   becomes a child of the class and takes the access of its in-class
-  declaration; otherwise it stays where it was written, `pub`. The adapter
-  can't tell `void ns::f() {}` (a namespace-qualified free function) from a
-  member, so that also comes out as an out-of-line `Method`.
-- **Free-function prototypes** are skipped, following the C adapter
-  (`c.rs` `tests::extern_declaration_skipped`).
+  declaration; otherwise it stays where it was written, `pub`.
+- **Two pipeline passes fix what one file can't see.** Both run at the start
+  of `resolve_references` (`pipeline.rs`), on every pass, so they undo
+  themselves when the header changes:
+  - `requalify_cpp_out_of_line` (sutra/550): after `using namespace N;`,
+    `void C::m() {}` is extracted as `C::m` but defines `N::C::m`. It is
+    renamed when its written name declares nothing and exactly one name the
+    `using`s in effect allow does. The old name is kept in
+    `requalified_from`.
+  - `retype_cpp_out_of_line` (sutra/554): the parser can't tell
+    `void ns::f() {}` from a member definition, so it emits `Method`. A
+    definition whose final name matches a `declaration_only` function, and
+    no `declaration_only` method, becomes `Function`. Side effect: receiver
+    calls (`MethodOnly`) no longer bind it.
 - When a declaration and a definition share a name, the resolver prefers the
-  bodied definition as a `Call` target.
+  bodied definition as a `Call` target, and qualified-name lookup
+  (`sutra_impact`, `sutra_symbol`) prefers the bodied row (sutra/546).
 
 ### Overloads
 
@@ -445,7 +321,10 @@ Set in sutra/534 (`resolver.rs`, the `lang == "cpp"` arm of
   enclosing namespace, then the global namespace. A name no scope declares
   falls through to the shared by-name steps.
 - **Receiver calls** (`x.m()`, `p->m()`) bind only methods, as in Rust.
-  `this->m` looks in the enclosing class first.
+  `this->m` looks in the enclosing class first. Any other receiver has a type
+  the parser doesn't track, so it skips the same-file scope lookup and binds
+  by name alone (sutra/547). Without that, `mem->Get()` inside `DBImpl::Get`
+  bound to `DBImpl::Get` as if it were certain.
 - **`Foo(args)`** is emitted as a `Call`. It binds the class, like
   `new Foo(..)`, never the constructor `Foo::Foo`; a callable named `Foo`
   still wins. The ref keeps its `Call` context so `sutra_impact` counts it.
@@ -464,11 +343,6 @@ Set in sutra/534 (`resolver.rs`, the `lang == "cpp"` arm of
   `CPP_STD_METHODS` (`size`, `push_back`, `c_str`, `load`, …) is recorded
   `NameOnly`, as Rust's list does (sutra/513). A user type with an STL-like
   API (`Slice::size()`) pays for this too.
-
-Known gaps: ADL, template-dependent names (`T::value`), namespace aliases
-and typedef'd qualifiers aren't modelled. Classes hidden by export macros
-(`class GTEST_API_ Foo`) aren't extracted, so refs to them stay unresolved,
-including through a `using` that names them.
 
 ### Templates
 
@@ -516,16 +390,20 @@ In either shape, the macro name isn't used as the symbol name. Instead:
   that share a file with production code.
 
 Catch2's `SECTION` and doctest's `SUBCASE` live inside a test body, so they
-are not symbols.
+are not symbols. Project-specific macros aren't recognised: Hyprland's
+`SUBTEST` yields functions named `SUBTEST`.
 
 Without this, `TEST` becomes a name collision hundreds of entries wide.
 
+Test paths: `*_test.*` and `*_unittest.*` on any C++ extension, plus
+`test/`/`tests/` dirs.
+
 ### FFI entry points
 
-A non-`static` function defined inside `extern "C"` gets `FLAG_FFI_ENTRY`.
-This covers both the block form and the single-declaration form. A `static`
-function inside the block still has internal linkage, so it isn't flagged.
-`extern "C++"` isn't flagged either.
+A non-`static` function defined or declared inside `extern "C"` gets
+`FLAG_FFI_ENTRY`. This covers both the block form and the single-declaration
+form. A `static` function inside the block still has internal linkage, so it
+isn't flagged. `extern "C++"` isn't flagged either.
 
 ### Module boundary strength
 
@@ -535,78 +413,141 @@ are ever indexed.
 ### Layering
 
 `cpp.rs` reuses `c.rs` helpers for the C subset, with their visibility widened
-to `pub(super)`, the same way `typescript.rs` reuses `javascript.rs`. C
-extraction is not copy-pasted.
+to `pub(super)`, the same way `typescript.rs` reuses `javascript.rs`.
+`cpp::parse` is `c::parse_dialect(ctx, Dialect::Cpp)`. C extraction is not
+copy-pasted.
 
-### Risks
+### Parse-error mitigation
 
-- **Macro noise dominates parse errors on real C++.** Common sources:
-  - export macros between `class` and the name (`class LEVELDB_EXPORT DB`);
-  - thread-safety annotations after declarators (`GUARDED_BY(mu_)`,
-    `void Lock() EXCLUSIVE_LOCK_FUNCTION()`), which tree-sitter reads as the
-    declarator, so a method named after the macro replaces the real member;
-  - object-like macros leading a declaration (`APICALL SP<T> N::f() {`),
-    which read as the return type, so the real return type folds into the
-    qualifier (`SP::N::f`).
+Macros, not C++ syntax, cause most parse errors on real code. Two
+byte-preserving rewrites run before tree-sitter sees the file.
 
-  The C++ adapter blanks these three before parsing
-  (`cpp::blank_macros`, sutra/545, sutra/548, sutra/553). A leading caps run
-  is blanked only when a whole `type declarator` follows it, so `HANDLE f()`
-  and `DWORD WINAPI f()` keep their caps return type, and `APICALL T f()`
-  with a caps return type stays unfixed (same shape as `DWORD WINAPI`). The annotation rule needs a
-  real declarator before the macro, so statement macros (`if (x)
-  CHECK(y);`), `Status OK(x);`, and K&R `f P((int))` wrappers are left
-  alone. Its backward token scan skips comments and directive lines: without
-  that, `// their own inverse` reads as a type and a name, and 2283 Hyprland
+**`cpp::blank_macros`** (`grammar_source`, always applied) blanks three
+macro shapes:
+
+- export macros between `class` and the name (`class LEVELDB_EXPORT DB`,
+  sutra/545);
+- annotations after a declarator (`GUARDED_BY(mu_)`,
+  `void Lock() EXCLUSIVE_LOCK_FUNCTION()`, sutra/548), which tree-sitter
+  reads as the declarator, so a method named after the macro replaced the
+  real member;
+- object-like macros leading a declaration (`APICALL SP<T> N::f() {`,
+  sutra/553), which read as the return type and folded the real one into the
+  qualifier (`SP::N::f`).
+
+Guards against over-blanking:
+
+- A leading caps run is blanked only when a whole `type declarator` follows
+  it, so `HANDLE f()` and `DWORD WINAPI f()` keep their caps return type.
+  `APICALL T f()` with a caps return type stays unfixed: it has the same
+  shape as `DWORD WINAPI`.
+- The annotation rule needs a real declarator before the macro, so statement
+  macros (`if (x) CHECK(y);`), `Status OK(x);`, and K&R `f P((int))`
+  wrappers are left alone.
+- Its backward token scan skips comments and directive lines. Without that,
+  `// their own inverse` reads as a type and a name, and 2283 Hyprland
   test-macro lines were blanked.
-  - `if UNLIKELY(x)`;
-  - `decltype(member)` in argument lists.
 
-  Budget for it in the adapter's error tolerance.
-- **Conditional directives that split a construct** (`#if` inside a
-  mem-initializer list, leveldb `env_posix.cc`) can wrap the rest of the
-  file in one ERROR node, leaving no symbols. When the primary parse has
-  errors, the parser pool re-parses with every `#if`/`#else`/`#endif` line
-  blanked (`LanguageAdapter::fallback_grammar_source`, C and C++) and keeps
-  the fallback only if it yields more symbols, or as many with a clean parse
-  (sutra/551). Symbol count is the yardstick because error-byte coverage
-  misranks: astrolog `xscreen.cpp` has a whole-file ERROR root whose intact
-  children still extract, and its fallback nests the file tail in one
-  function. ERROR nodes are deliberately not descended into: in
-  `env_posix.cc` a class swallows the rest of the file, so its "members"
-  would be misattributed.
-- **tree-sitter-cpp defects:**
-  - comma expressions inside parenthesized conditions;
-  - `T *this;` local declarations, which Ghidra emits.
+**Conditional-directive fallback** (`fallback_grammar_source`, C and C++,
+sutra/551). An `#if` inside a construct, such as a mem-initializer list in
+leveldb's `env_posix.cc`, can wrap the rest of the file in one ERROR node
+and leave no symbols. When the primary parse has errors, the parser pool
+re-parses with every `#if`/`#else`/`#endif` line blanked. It keeps the
+fallback only if it yields more symbols, or as many with a clean parse.
 
-  Both matter only for decompiled `.c` routed to cpp.
+- Symbol count is the yardstick because error-byte coverage misranks:
+  astrolog `xscreen.cpp` has a whole-file ERROR root whose intact children
+  still extract, and its fallback nests the file tail in one function.
+- ERROR nodes are deliberately not descended into. In `env_posix.cc` a class
+  swallows the rest of the file, so its "members" would be misattributed.
 
-## Shared work
+### Dogfood results
 
-Both languages benefit from infrastructure that's not language-specific:
+Measured at `cd3111d` (2026-10-08) on scratch copies, `languages = ["cpp"]`,
+with a hand-written `compile_commands.json` at the root (leveldb
+`-I include -I .`; Hyprland `-I . -I src -I protocols`). The first pass,
+before sutra/545–554, is in sutra/536.
 
-- **Cargo.toml:** Add `tree-sitter-c` and `tree-sitter-python` as
-  dependencies.
-- **LanguageRegistry:** Register both adapters in `default_registry()`.
-  Workspace registration needs to accept `"c"` and `"python"` as language
-  strings.
-- **`sutra workspaces add`:** Currently takes a single language. For mixed
-  codebases, the workspace registration already accepts a list of languages
-  — no change needed.
-- **Test coverage:** Each adapter needs at least: a smoke parse test, a
-  symbol extraction test covering all kinds, a reference classification
-  test, an import edge test, and a complexity test. Follow the patterns in
-  `src/parser/rust.rs::tests` and the integration tests in
-  `tests/review-test.rs`.
+| | leveldb (core) | leveldb (+ third_party) | Hyprland | astrolog |
+|---|---|---|---|---|
+| Files | 133 | 405 | 1096 | 44 |
+| Parse without errors | 95.5% | 77.3% | 84.9% | 22.7% |
+| Symbols | 3498 | 15445 | 22062 | 6413 |
+| Ref sites | 16118 | 73450 | 136571 | 40832 |
+| — resolved | 54.3% | 48.6% | 45.3% | 78.0% |
+| — name-only | 21.7% | 11.2% | 23.4% | 9.5% |
+| — local binding | 0.9% | 4.4% | 1.0% | 0.0% |
+| — unresolved | 23.1% | 35.8% | 30.4% | 12.4% |
+| Quoted includes resolved | 405/439 | 545/1067 | 4329/4438 | 43/43 |
+| Out-of-line definitions | 305 | 829 | 5387 | 2 |
+| — unpaired with a declaration | 0 | 133 | 5 | 2 |
 
-## Priority
+How to read it:
 
-C is simpler to add (no dynamic dispatch ambiguity, no decorator analysis,
-straightforward visibility) and the header resolution problem is solvable
-with the relative-includes-first approach. Python is higher-value (much
-larger ecosystem, more AI-assisted projects) but the reference noise is a
-real quality concern.
+- **Ref sites** count one per `(line, col, context_kind)`, so overload rows
+  (sutra/543) aren't double-counted. *Resolved* excludes name-only bindings,
+  which are guesses by design (std method names, unknown receivers). The
+  `sutra parse` summary line counts name-only as resolved.
+- **Unresolved is mostly correct.** The top unresolved names on leveldb are
+  `string`, `vector`, `push_back`, `ostream`, `printf`, and gtest's
+  `EXPECT_EQ`/`ASSERT_TRUE` (see the next bullet). They aren't defined in the
+  workspace, so binding them would be wrong.
+- **leveldb + third_party is degraded by a regression.** googletest's
+  `gtest.h` extracts 0 symbols at `cd3111d`; it extracted 379 before
+  sutra/553's leading-macro blanking (bisected, sutra/555). All 133 unpaired
+  definitions are in third_party, and gtest's macros go unresolved. Core
+  leveldb is unaffected.
+- **Unresolved quoted includes** are all outside the hand-written `-I` set:
+  leveldb's are `gtest/gtest.h`, `benchmark/benchmark.h` (third_party
+  include dirs) and the generated `port/port_config.h`; Hyprland's are
+  build-generated headers (Wayland protocol bindings, `version.h`,
+  `build.hpp`). A real CMake `compile_commands.json` closes
+  them (sutra/536 measured 1051/1056 on leveldb).
+- **Pairing**: every core-leveldb out-of-line definition pairs with its
+  declaration. Hyprland went 2757 → 355 (sutra/550) → 13 (sutra/552) → 5
+  (sutra/553); the rest are explicit specializations of class-template
+  members and a class body broken by a `DEFINE_PROP` member macro. 349
+  Hyprland definitions are retyped to `function` (sutra/554).
+- **Test macros**: leveldb has 230 gtest tests, all named `Suite.Name` and
+  none named `TEST`. Hyprland's own `SUBTEST` macro isn't recognised and
+  yields 47 functions named `SUBTEST`.
+- **astrolog** is pre-ANSI-era C++: K&R `CONST` and `P((args))` macros push
+  most files into error, but intact children still extract, so its symbols
+  and resolution hold up.
+- **Wall time**: leveldb full index 73s, dominated by git history ingestion
+  (sutra/536 measured parse + resolve at about 2s). Hyprland took 140–148s in sutra/536. No
+  parse timeouts on any corpus.
 
-Recommendation: C first (cleaner integration, validates the adapter
-interface on a third language), Python second (benefits from any interface
-adjustments discovered during C).
+### Known gaps
+
+Not modelled; each is a deliberate stop, not a pending bug:
+
+- **ADL.** An unqualified call is never looked up through its argument
+  types' namespaces. It falls through to the by-name steps.
+- **Overload resolution.** A call links to every overload (see above). A
+  declared-only overload with a defined sibling gets no row.
+- **Template-dependent names** (`T::value`, `typename T::iterator`),
+  **namespace aliases** (`namespace fs = ...`) and **typedef'd qualifiers**
+  stay unresolved or bind by name.
+- **Macros.** Only the three blanked shapes above are handled. Remaining
+  failure sources on the dogfood corpora: `if UNLIKELY(x)` (Hyprland),
+  `= {}` default arguments, `typeid`, `decltype(member)` in argument lists,
+  and K&R-era `CONST` / `P((args))` (astrolog). A class whose head the blanker
+  doesn't match (anything between the macros and the name other than
+  `[[...]]` attributes) isn't extracted, so refs to it stay unresolved,
+  including through a `using` that names it. Budget for this in the adapter's error
+  tolerance.
+- **Explicit specializations of class-template members** and class bodies
+  broken by a member macro (`DEFINE_PROP`) leave a handful of out-of-line
+  definitions unpaired.
+- **C++20 modules** (`cppm`, `ixx`, `import`/`export module`) are not
+  indexed.
+- **`compile_commands.json`** is read only from the workspace root
+  (`c_imports::parse_compile_commands`). A build directory elsewhere has to
+  be copied or symlinked in. It affects include edges only, never symbols
+  or ref resolution.
+- **tree-sitter-cpp defects**: comma expressions inside parenthesized
+  conditions, and `T *this;` local declarations (which Ghidra emits). Both
+  matter only for decompiled `.c` routed to cpp.
+- **`sutra_impact` is not read-only**: it writes guard acks to
+  `<workspace>/.sutra/acks/`. Dogfood third-party repos from a copy.
