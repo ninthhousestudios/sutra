@@ -1000,9 +1000,11 @@ fn extracted_imports(rows: Vec<crate::db::ImportRow>) -> Vec<parser::ExtractedIm
 /// pass can return it to the written name when that becomes declared, or
 /// move it when the header's namespace changes and the file does not.
 /// Runs before resolution, which binds calls by these names. Returns the
-/// number of definitions renamed.
-fn requalify_cpp_out_of_line(db: &Db) -> Result<usize> {
-    let rows = db.cpp_pairing_symbols()?;
+/// new name of each definition renamed, by id.
+fn requalify_cpp_out_of_line(
+    db: &Db,
+    rows: &[crate::db::CppPairingSymbol],
+) -> Result<HashMap<i64, String>> {
     let declared: HashSet<&str> = rows
         .iter()
         .filter(|s| s.declaration_only)
@@ -1025,7 +1027,7 @@ fn requalify_cpp_out_of_line(db: &Db) -> Result<usize> {
         by_file.entry(def.file_id).or_default().push(def);
     }
 
-    let mut renamed = 0;
+    let mut renamed = HashMap::new();
     for (file_id, defs) in by_file {
         let imports = extracted_imports(db.imports_for_file(file_id)?);
         // Most unpaired definitions have no `using` naming a declaration;
@@ -1060,23 +1062,65 @@ fn requalify_cpp_out_of_line(db: &Db) -> Result<usize> {
             if target != def.qualified_name
                 && db.requalify_symbol(def.id, &target, (target != written).then_some(written))?
             {
-                renamed += 1;
+                renamed.insert(def.id, target);
             }
         }
     }
     Ok(renamed)
 }
 
+/// Give each out-of-line C++ definition the kind of the declaration it
+/// pairs with. The parser makes every qualified definition (`void N::f() {}`)
+/// a method, unable to tell a class `N` from a namespace; one whose name
+/// declares a namespace-scope function prototype is a function (sutra/554).
+/// Recomputed from the current names on every pass, so a definition returns
+/// to method when its prototype goes. `renamed` holds the names
+/// [`requalify_cpp_out_of_line`] gave since `rows` were read. Returns the
+/// number of definitions whose kind changed.
+fn retype_cpp_out_of_line(
+    db: &Db,
+    rows: &[crate::db::CppPairingSymbol],
+    renamed: &HashMap<i64, String>,
+) -> Result<usize> {
+    let declared_kinds = |kind: &str| -> HashSet<&str> {
+        rows.iter()
+            .filter(|s| s.declaration_only && s.kind == kind)
+            .map(|s| s.qualified_name.as_str())
+            .collect()
+    };
+    let functions = declared_kinds("function");
+    let methods = declared_kinds("method");
+    let kinds: Vec<(i64, &str)> = rows
+        .iter()
+        .filter(|s| s.out_of_line && !s.declaration_only)
+        .filter_map(|def| {
+            let name = renamed.get(&def.id).unwrap_or(&def.qualified_name).as_str();
+            let kind = if functions.contains(name) && !methods.contains(name) {
+                "function"
+            } else {
+                "method"
+            };
+            (kind != def.kind).then_some((def.id, kind))
+        })
+        .collect();
+    db.set_symbol_kinds(&kinds)
+}
+
 fn resolve_references(db: &Db, workspace_root: &Path) -> Result<(i64, i64, i64)> {
     // Query resolution work from DB — includes freshly-parsed files,
     // dependents of deleted symbols, and orphans from interrupted parses.
     log_phase_rss("post_parse:start");
-    let requalified = requalify_cpp_out_of_line(db)?;
-    if requalified > 0 {
+    let pairing = db.cpp_pairing_symbols()?;
+    let requalified = requalify_cpp_out_of_line(db, &pairing)?;
+    if !requalified.is_empty() {
         info!(
-            count = requalified,
+            count = requalified.len(),
             "re-qualified C++ out-of-line definitions through using"
         );
+    }
+    let retyped = retype_cpp_out_of_line(db, &pairing, &requalified)?;
+    if retyped > 0 {
+        info!(count = retyped, "re-typed C++ out-of-line definitions");
     }
     let resolution_ids = db.files_needing_resolution()?;
     let resolution_set: HashSet<i64> = resolution_ids.into_iter().collect();

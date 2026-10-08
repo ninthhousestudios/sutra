@@ -782,6 +782,58 @@ fn header_namespace_change_returns_definitions_to_their_written_name() {
     );
 }
 
+// --- out-of-line free-function definitions (sutra/554) --------------------
+
+const ACTIONS_HPP: &str = r#"#pragma once
+namespace cfg::actions { void focus(); void reload(); }
+namespace cfg { class Bar { public: void go(); }; }
+"#;
+
+const ACTIONS: &str = "src/actions.cpp";
+
+const ACTIONS_CPP: &str = r#"#include "actions.hpp"
+void cfg::actions::focus() {}
+void cfg::Bar::go() { cfg::actions::focus(); }
+using namespace cfg;
+void actions::reload() {}
+"#;
+
+impl Fixture {
+    /// Kind of the symbol `qualified` defined in `path`.
+    fn kind_in(&self, path: &str, qualified: &str) -> String {
+        let file = self.db.file_by_path(path).unwrap().unwrap();
+        self.db
+            .find_symbols_by_file(file.id)
+            .unwrap()
+            .into_iter()
+            .find(|s| &*s.qualified_name == qualified)
+            .unwrap_or_else(|| panic!("no {qualified} in {path}"))
+            .kind
+            .to_string()
+    }
+}
+
+#[test]
+fn definition_of_a_namespace_function_prototype_is_a_function() {
+    let fx = Fixture::parse_files(&[("src/actions.hpp", ACTIONS_HPP), (ACTIONS, ACTIONS_CPP)]);
+    assert_eq!(fx.kind_in(ACTIONS, "cfg::actions::focus"), "function");
+    // Paired only after a `using` re-qualifies it.
+    assert_eq!(fx.kind_in(ACTIONS, "cfg::actions::reload"), "function");
+    assert_eq!(fx.kind_in(ACTIONS, "cfg::Bar::go"), "method");
+    assert_eq!(
+        fx.target(ACTIONS, ACTIONS_CPP, "{ cfg::actions::focus(); }", "focus"),
+        Some(("cfg::actions::focus".to_string(), ACTIONS.to_string()))
+    );
+
+    // Without the prototype nothing says `actions` is a namespace.
+    fx.edit_and_refresh(
+        "src/actions.hpp",
+        &ACTIONS_HPP.replace("void focus(); ", ""),
+    );
+    assert_eq!(fx.kind_in(ACTIONS, "cfg::actions::focus"), "method");
+    assert_eq!(fx.kind_in(ACTIONS, "cfg::actions::reload"), "function");
+}
+
 /// Bound-ref rate and resolution-method mix on a real C++ tree:
 /// `SUTRA_CPP_CORPUS=/path/to/leveldb cargo test --test cpp-resolution-test
 /// -- --ignored --nocapture`.

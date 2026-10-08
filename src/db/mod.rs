@@ -425,6 +425,8 @@ pub struct CppPairingSymbol {
     pub id: i64,
     pub file_id: i64,
     pub qualified_name: String,
+    /// `function` or `method`.
+    pub kind: String,
     pub start_line: i64,
     /// A bodiless declaration (`language_attrs.declaration_only`).
     pub declaration_only: bool,
@@ -2031,7 +2033,8 @@ impl Db {
             "SELECT id, file_id, qualified_name, start_line,
                     COALESCE(json_extract(language_attrs, '$.declaration_only'), 0),
                     COALESCE(json_extract(language_attrs, '$.out_of_line'), 0),
-                    json_extract(language_attrs, '$.requalified_from')
+                    json_extract(language_attrs, '$.requalified_from'),
+                    kind
              FROM symbols
              WHERE json_extract(language_attrs, '$.declaration_only')
                 OR json_extract(language_attrs, '$.out_of_line')",
@@ -2042,6 +2045,7 @@ impl Db {
                     id: row.get(0)?,
                     file_id: row.get(1)?,
                     qualified_name: row.get(2)?,
+                    kind: row.get(7)?,
                     start_line: row.get(3)?,
                     declaration_only: row.get(4)?,
                     out_of_line: row.get(5)?,
@@ -2109,6 +2113,31 @@ impl Db {
             tx.commit()?;
         }
         Ok(true)
+    }
+
+    /// Set the kind of each `(id, kind)` symbol. Returns the number changed.
+    pub fn set_symbol_kinds(&self, kinds: &[(i64, &str)]) -> Result<usize> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        let tx = batch_aware_transaction(&conn)?;
+        let mut changed = 0;
+        for (id, kind) in kinds {
+            changed += conn
+                .prepare_cached("UPDATE symbols SET kind = ?2 WHERE id = ?1 AND kind != ?2")?
+                .execute(params![id, kind])?;
+        }
+        if changed > 0 {
+            conn.execute(
+                "UPDATE index_meta SET data_generation = data_generation + 1 WHERE id = 1",
+                [],
+            )?;
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(changed)
     }
 
     /// Return IDs of all files that need ref resolution.
