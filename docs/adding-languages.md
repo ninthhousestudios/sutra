@@ -468,6 +468,13 @@ fallback only if it yields more symbols, or as many with a clean parse.
 - Symbol count is the yardstick because error-byte coverage misranks:
   astrolog `xscreen.cpp` has a whole-file ERROR root whose intact children
   still extract, and its fallback nests the file tail in one function.
+- Branches whose braces don't balance would leave a `{` unmatched if all of
+  them stayed live, as when `#if`/`#else` gives one body two heads (googlemock
+  `gmock-matchers-comparisons_test.cc`: `TEST(T, DISABLED_X) {` / `TEST(T, X) {`).
+  So the fallback keeps only the first unbalanced branch of each conditional
+  and blanks the rest (sutra/556). Balanced branches all stay live. On the
+  corpora this took that file from 0 to 288 symbols and astrolog `swecl.cpp`
+  from 44 to 88; no other file changed.
 - ERROR nodes are deliberately not descended into. In `env_posix.cc` a class
   swallows the rest of the file, so its "members" would be misattributed.
 

@@ -2980,6 +2980,29 @@ int f(int x) {
     }
 
     #[test]
+    fn conditional_function_heads_do_not_swallow_the_namespace() {
+        // googlemock gmock-matchers-comparisons_test.cc: each branch opens
+        // the same body, so with both live one `{` is never closed and the
+        // namespace became one ERROR with no symbols (sutra/556).
+        let r = parse_cpp(concat!(
+            "namespace testing {\n",
+            "TEST(A, B) {}\n",
+            "#if defined(_MSC_VER)\n",
+            "TEST(Cmp, DISABLED_Move) {\n",
+            "#else\n",
+            "TEST(Cmp, Move) {\n",
+            "#endif\n",
+            "  int m{0};\n",
+            "}\n",
+            "void after() {}\n",
+            "}  // namespace testing\n",
+        ));
+        sym(&r, "testing::A.B");
+        sym(&r, "testing::Cmp.DISABLED_Move");
+        sym(&r, "testing::after");
+    }
+
+    #[test]
     fn blank_macros_operator_argument_calls() {
         assert_eq!(blank_macros("F(LT, <)\nint x;"), "        \nint x;");
         assert_eq!(blank_macros("int a; F(NE, !=);"), "int a;          ;");

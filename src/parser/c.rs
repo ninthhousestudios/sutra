@@ -86,37 +86,174 @@ impl Dialect {
 /// mem-initializer list (leveldb `env_posix.cc`) — wraps everything after it
 /// in an ERROR node and the file yields no symbols (sutra/551). With the
 /// directives gone every branch reads as live code, which is valid far more
-/// often than the conditional itself. It is also wrong sometimes (two
-/// branches that each open a function head), so it is a fallback the parser
-/// pool takes only when it reduces error coverage, never the primary parse.
+/// often than the conditional itself. It is also wrong sometimes, so it is a
+/// fallback the parser pool takes only when it yields more symbols, never the
+/// primary parse.
+///
+/// One way it is wrong is handled here: alternative branches that each open
+/// (or close) a brace, like two function heads sharing one body
+/// (`#if A\nTEST(T, DISABLED_X) {\n#else\nTEST(T, X) {\n#endif`, googlemock
+/// `gmock-matchers-comparisons_test.cc`). Both live leaves a `{` unmatched,
+/// and the enclosing namespace becomes one ERROR (sutra/556). Of the branches
+/// in a conditional whose braces do not balance, only the first stays live;
+/// the others are blanked whole, nested conditionals included. Balanced
+/// branches all stay live.
 ///
 /// Length-preserving and ASCII-only, like `cpp::blank_macros`, so
 /// node offsets stay valid against the original source.
 pub(super) fn blank_conditional_directives(source: &str) -> Option<String> {
     let bytes = source.as_bytes();
     let mut out: Option<Vec<u8>> = None;
+    // Per open conditional: the finished branch bodies, and where the
+    // current one starts.
+    let mut groups: Vec<(Vec<(usize, usize)>, usize)> = Vec::new();
     let mut line_start = 0;
     while line_start < bytes.len() {
         let mut end = line_end(bytes, line_start);
         let hash = skip_blanks(bytes, line_start, end);
-        if bytes.get(hash) == Some(&b'#') && is_conditional_directive(bytes, hash + 1, end) {
+        let directive = (bytes.get(hash) == Some(&b'#'))
+            .then(|| conditional_directive(bytes, hash + 1, end))
+            .flatten();
+        if let Some(directive) = directive {
             // A trailing backslash continues the directive onto the next line.
             while end < bytes.len() && continues(bytes, hash, end) {
                 end = line_end(bytes, end + 1);
             }
             let buf = out.get_or_insert_with(|| bytes.to_vec());
-            buf[hash..end]
-                .iter_mut()
-                .filter(|b| !matches!(b, b'\n' | b'\r'))
-                .for_each(|b| *b = b' ');
+            blank(&mut buf[hash..end]);
+            let body = (end + 1).min(bytes.len());
+            match directive {
+                Conditional::Open => groups.push((Vec::new(), body)),
+                Conditional::Alternative => {
+                    if let Some((branches, current)) = groups.last_mut() {
+                        branches.push((*current, line_start));
+                        *current = body;
+                    }
+                }
+                Conditional::Close => {
+                    if let Some((mut branches, current)) = groups.pop() {
+                        branches.push((current, line_start));
+                        blank_unbalanced_alternatives(buf, &branches);
+                    }
+                }
+            }
         }
         line_start = end + 1;
     }
     out.map(|buf| {
-        // Every byte overwritten was part of a line we blanked whole, so any
-        // multi-byte character in a trailing comment went with it entirely.
-        String::from_utf8(buf).expect("invariant: whole directive lines were blanked")
+        // Every byte overwritten was part of a line or branch we blanked
+        // whole, so any multi-byte character went with it entirely.
+        String::from_utf8(buf).expect("invariant: whole lines were blanked")
     })
+}
+
+/// Blank every branch body in `branches` whose braces do not balance, except
+/// the first such branch.
+fn blank_unbalanced_alternatives(buf: &mut [u8], branches: &[(usize, usize)]) {
+    let unbalanced: Vec<(usize, usize)> = branches
+        .iter()
+        .copied()
+        .filter(|&(start, end)| brace_delta(&buf[start..end]) != 0)
+        .collect();
+    for &(start, end) in unbalanced.iter().skip(1) {
+        blank(&mut buf[start..end]);
+    }
+}
+
+/// Overwrite `bytes` with spaces, keeping line breaks.
+fn blank(bytes: &mut [u8]) {
+    bytes
+        .iter_mut()
+        .filter(|b| !matches!(b, b'\n' | b'\r'))
+        .for_each(|b| *b = b' ');
+}
+
+/// Count of `{` minus count of `}` in `code`, skipping comments, string and
+/// character literals, and directive lines. Raw strings and digit separators
+/// (`1'000`) are recognized; an unterminated literal runs to the line end.
+fn brace_delta(code: &[u8]) -> isize {
+    let mut delta = 0;
+    let mut i = 0;
+    let mut line_begin = true;
+    while i < code.len() {
+        let b = code[i];
+        let next = code.get(i + 1).copied();
+        match b {
+            b'\n' => line_begin = true,
+            b' ' | b'\t' | b'\r' => {}
+            b'#' if line_begin => {
+                let mut end = line_end(code, i);
+                while end < code.len() && continues(code, i, end) {
+                    end = line_end(code, end + 1);
+                }
+                i = end;
+                continue;
+            }
+            b'/' if next == Some(b'/') => {
+                i = line_end(code, i);
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                i = code[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(code.len(), |p| i + 2 + p + 2);
+                line_begin = false;
+                continue;
+            }
+            b'"' if i > 0 && code[i - 1] == b'R' => {
+                i = raw_string_end(code, i);
+                line_begin = false;
+                continue;
+            }
+            b'"' | b'\'' if !(b == b'\'' && i > 0 && code[i - 1].is_ascii_digit()) => {
+                i = quoted_end(code, i);
+                line_begin = false;
+                continue;
+            }
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+        if !matches!(b, b'\n' | b' ' | b'\t' | b'\r') {
+            line_begin = false;
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// Index just past the literal quoted by `code[open]`, honouring `\`
+/// escapes, or the line end when it is unterminated.
+fn quoted_end(code: &[u8], open: usize) -> usize {
+    let quote = code[open];
+    let mut i = open + 1;
+    while i < code.len() {
+        match code[i] {
+            b'\\' => i += 2,
+            b'\n' => return i,
+            b if b == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    code.len()
+}
+
+/// Index just past the raw string `R"delim(...)delim"` whose `"` is at
+/// `open`, or `code.len()` when it is unterminated.
+fn raw_string_end(code: &[u8], open: usize) -> usize {
+    let Some(paren) = code[open..].iter().position(|&b| b == b'(') else {
+        return code.len();
+    };
+    let delim = &code[open + 1..open + paren];
+    let mut closing = Vec::with_capacity(delim.len() + 2);
+    closing.push(b')');
+    closing.extend_from_slice(delim);
+    closing.push(b'"');
+    code[open + paren..]
+        .windows(closing.len())
+        .position(|w| w == closing.as_slice())
+        .map_or(code.len(), |p| open + paren + p + closing.len())
 }
 
 /// Index of the `\n` ending the line that starts at `start`, or `len`.
@@ -142,18 +279,31 @@ pub(super) fn skip_blanks(bytes: &[u8], mut i: usize, end: usize) -> usize {
     i
 }
 
-/// Whether the directive name after a `#` at `start` opens, continues or
-/// closes a conditional.
-fn is_conditional_directive(bytes: &[u8], start: usize, end: usize) -> bool {
+/// A conditional directive's role in its group.
+#[derive(Clone, Copy)]
+enum Conditional {
+    /// `#if`, `#ifdef`, `#ifndef`.
+    Open,
+    /// `#elif`, `#elifdef`, `#elifndef`, `#else`.
+    Alternative,
+    /// `#endif`.
+    Close,
+}
+
+/// The role of the directive named after a `#` at `start`, if it opens,
+/// continues or closes a conditional.
+fn conditional_directive(bytes: &[u8], start: usize, end: usize) -> Option<Conditional> {
     let name_start = skip_blanks(bytes, start, end);
     let name_end = bytes[name_start..end]
         .iter()
         .position(|b| !b.is_ascii_alphabetic())
         .map_or(end, |p| name_start + p);
-    matches!(
-        &bytes[name_start..name_end],
-        b"if" | b"ifdef" | b"ifndef" | b"elif" | b"elifdef" | b"elifndef" | b"else" | b"endif"
-    )
+    match &bytes[name_start..name_end] {
+        b"if" | b"ifdef" | b"ifndef" => Some(Conditional::Open),
+        b"elif" | b"elifdef" | b"elifndef" | b"else" => Some(Conditional::Alternative),
+        b"endif" => Some(Conditional::Close),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,6 +1780,42 @@ int f(int x) {
             "trailing multi-byte comment blanked whole"
         );
         assert_eq!(lines[8], "#include <x.h>");
+    }
+
+    #[test]
+    fn unbalanced_alternative_branches_keep_only_the_first() {
+        let src = "#if A\nf(1) {\n#elif B\n#if C\ng() {\n#endif\n#else\nh() {\n#endif\nint x;\n}\n";
+        let out = blank_conditional_directives(src).expect("has directives");
+        assert_eq!(out.len(), src.len());
+        let code: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(code, ["f(1) {", "int x;", "}"]);
+    }
+
+    #[test]
+    fn balanced_alternative_branches_all_stay_live() {
+        let src = "#ifdef A\nvoid a() {}\n#else\nvoid b() { if (x) {} }\n#endif\n";
+        let out = blank_conditional_directives(src).expect("has directives");
+        let code: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(code, ["void a() {}", "void b() { if (x) {} }"]);
+    }
+
+    #[test]
+    fn brace_delta_skips_literals_comments_and_directives() {
+        assert_eq!(brace_delta(b"f() {"), 1);
+        assert_eq!(brace_delta(b"s = \"{\\\"{\"; c = '{'; n = 1'000; }"), -1);
+        assert_eq!(
+            brace_delta(b"// {\n/* { */ r = R\"x({\")x\";\n#define O {\n"),
+            0
+        );
+        assert_eq!(brace_delta(b"#define O \\\n  {\n{"), 1);
     }
 
     #[test]
