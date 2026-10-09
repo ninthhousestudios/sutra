@@ -495,13 +495,35 @@ async fn cmd_serve_stdio(config: Arc<Config>) -> Result<(), Box<dyn std::error::
     maybe_reparse_cwd(&config, &ws_config, &db_cache, &parse_coord);
 
     let (stdin, stdout) = stdio();
-    let service = server.serve((stdin, stdout)).await?;
-
-    tokio::select! {
-        res = service.waiting() => { res?; }
-        _ = shutdown_signal() => { tracing::info!("shutdown signal received"); }
+    let outcome = async {
+        let service = server.serve((stdin, stdout)).await?;
+        tokio::select! {
+            res = service.waiting() => { res?; }
+            _ = shutdown_signal() => { tracing::info!("shutdown signal received"); }
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
     }
-    Ok(())
+    .await;
+
+    // Exit here rather than returning: the startup reparse runs on tokio's
+    // blocking pool, and dropping the runtime waits for blocking tasks. A
+    // returned error would leave the process alive, stdout closed and silent,
+    // until a full re-extraction finished (85s on a 387-file Python workspace).
+    // Claude Code probes with `server/discover` before `initialize`; rmcp
+    // rejects it and the client restarts the server without the probe, but
+    // only if this process exits within its 30s connect budget. A clean
+    // disconnect must not linger either: an orphaned parse would race the next
+    // session's startup reparse on the same DB. Killing the parse is safe
+    // because the parser stamp is written only after full coverage, so the
+    // next startup redoes it.
+    let code = match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    };
+    std::process::exit(code)
 }
 
 fn maybe_reparse_cwd(
