@@ -7,7 +7,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerInfo};
+use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -965,7 +965,7 @@ impl SutraServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for SutraServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         // This string is the one piece of sutra prose that survives MCP tool
         // deferral: when a host withholds tool schemas and sends bare names, the
         // `instructions` field still lands whole. So it carries a batch-load line
@@ -991,7 +991,7 @@ impl ServerHandler for SutraServer {
              the graph refreshes before each query. sutra_help() is the long-form reference.",
             version = env!("CARGO_PKG_VERSION"),
         );
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(instructions)
     }
 }

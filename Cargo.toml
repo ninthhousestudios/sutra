@@ -25,7 +25,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # MCP (same as sangha/chitta)
-rmcp = { version = "1", features = ["server", "transport-io", "transport-streamable-http-server", "macros", "schemars"] }
+rmcp = { version = "3.5.1", features = ["server", "transport-io", "transport-streamable-http-server", "macros", "schemars"] }
 schemars = "1"
 
 # Database (same as sangha)
