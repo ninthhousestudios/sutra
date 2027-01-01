@@ -745,7 +745,7 @@ inert. Only a glob's *literal prefix* counts (`constraints::glob_targets_tests`)
 
 `constraints::constraint_targets_tests` decides which globs a kind puts in play
 (sutra/296): `scope` always, plus `forbidden_dep`'s `from`/`to` and
-`forbidden_external`'s `from`. `confined_external`'s `allowed_in` is deliberately
+`forbidden_external`'s `from` and `max_fan_in`'s `target`. `confined_external`'s `allowed_in` is deliberately
 excluded — it is an allowlist, so naming `tests/**` there says test usage is
 *permitted*, the opposite of aiming the rule at tests. Component-named kinds
 (`boundary`) carry no path of their own and rest on scope alone.
@@ -792,6 +792,12 @@ contract only.
   (sutra/296). Findings stay one per `(file, crate)`. Manifest-derived findings
   are unaffected — `[dev-dependencies]` is already its own axis via
   `include_dev`.
+- `max_fan_in` (sutra/560): `max_fan_in_findings` subtracts test-path importers
+  from the live importer set, in both engines, unless the constraint sets
+  `include_tests` or its `target` is test-directed. Diff attribution ignores
+  them too, so a test file dropping its import can't offset a new production
+  importer. Classification is by file path only: a file that imports the target
+  solely from an inline `#[cfg(test)]` module still counts.
 - Guard *edge* paths (`evaluate_raw`, `guard::proposed edges`,
   `get_incoming_edges`) drop test edges unconditionally rather than honouring
   `include_tests` — the review path still enforces that case, and an edit-time

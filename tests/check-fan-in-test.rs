@@ -294,3 +294,75 @@ fn check_sees_working_tree_fan_in_after_incremental_refresh() {
         report.blocking
     );
 }
+
+const TEST_IMPORTER: &str = "use demo::state::State;\n#[test]\nfn t() { let _s: State = State; }\n";
+
+#[test]
+fn a_new_test_file_does_not_count_as_an_importer() {
+    // Regression (sutra/560): test code is excluded from every constraint kind
+    // by default, yet a staged integration test blocked the commit.
+    let fx = drifted_fixture();
+    let root = &fx.ws.root;
+    write(root, "tests/uses_state.rs", TEST_IMPORTER);
+    git(root, &["add", "-A"]);
+    refresh(&fx);
+
+    let report = run_check(&fx, "staged");
+    assert!(!report.failed(), "{:#?}", report.blocking);
+    let found = fan_in_findings(&report);
+    assert_eq!(found[0].delta, FindingDelta::PreExisting);
+    assert!(
+        found[0].detail.contains("fan-in is 4"),
+        "{}",
+        found[0].detail
+    );
+}
+
+#[test]
+fn include_tests_counts_a_new_test_file() {
+    let fx = drifted_fixture();
+    let root = &fx.ws.root;
+    let rules = std::fs::read_to_string(root.join(".sutra/rules.toml")).unwrap();
+    write(
+        root,
+        ".sutra/rules.toml",
+        &format!("{rules}include_tests = true\n"),
+    );
+    write(root, "tests/uses_state.rs", TEST_IMPORTER);
+    git(root, &["add", "-A"]);
+    refresh(&fx);
+
+    let report = run_check(&fx, "staged");
+    assert!(report.failed(), "{:#?}", report.below_threshold);
+    let found = fan_in_findings(&report);
+    assert_eq!(found[0].delta, FindingDelta::Introduced);
+    assert!(
+        found[0].detail.contains("fan-in is 5"),
+        "{}",
+        found[0].detail
+    );
+}
+
+#[test]
+fn a_test_file_dropping_its_import_does_not_offset_a_new_importer() {
+    let fx = drifted_fixture();
+    let root = &fx.ws.root;
+    write(root, "tests/uses_state.rs", TEST_IMPORTER);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "add test"]);
+    refresh(&fx);
+
+    write(root, "tests/uses_state.rs", "#[test]\nfn t() {}\n");
+    write(root, "src/d.rs", IMPORTER);
+    write(
+        root,
+        "src/lib.rs",
+        "pub mod state;\npub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+    );
+    git(root, &["add", "-A"]);
+    refresh(&fx);
+
+    let report = run_check(&fx, "staged");
+    assert!(report.failed(), "{:#?}", report.below_threshold);
+    assert_eq!(fan_in_findings(&report)[0].delta, FindingDelta::Introduced);
+}

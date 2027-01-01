@@ -86,6 +86,7 @@ pub fn constraint_targets_tests(c: &Constraint, is_test_path: &dyn Fn(&str) -> b
     let own_globs: &[&str] = match &c.kind {
         ConstraintKind::ForbiddenDep { from, to } => &[from, to],
         ConstraintKind::ForbiddenExternal { from, .. } => &[from],
+        ConstraintKind::MaxFanIn { target, .. } => &[target],
         _ => &[],
     };
     c.scope

@@ -2576,6 +2576,34 @@ name = "config-fan-in"
     }
 
     #[test]
+    fn max_fan_in_skips_test_file_importers_unless_included() {
+        // sutra/560: 10 production importers plus two test files.
+        let files = [
+            (1, "src/config.rs"),
+            (300, "tests/a.rs"),
+            (301, "test/b_test.dart"),
+        ];
+        let add_tests = |conn: &Connection| {
+            conn.execute_batch(
+                "INSERT INTO imports (file_id, resolved_file_id, is_test) VALUES (300, 1, 1), (301, 1, 1);",
+            )
+            .unwrap();
+        };
+
+        let (conn, dir) = fan_in_fixture(&files, &[(1, 10)], CONFIG_FAN_IN_RULE);
+        add_tests(&conn);
+        let outcome = check_file_constraints(&conn, dir.path(), 1);
+        assert!(outcome.active.is_empty(), "{:#?}", outcome.active);
+
+        let rule = format!("{CONFIG_FAN_IN_RULE}include_tests = true\n");
+        let (conn, dir) = fan_in_fixture(&files, &[(1, 10)], &rule);
+        add_tests(&conn);
+        let outcome = check_file_constraints(&conn, dir.path(), 1);
+        assert_eq!(outcome.active.len(), 1);
+        assert!(outcome.active[0].detail.contains("fan-in is 12"));
+    }
+
+    #[test]
     fn max_fan_in_glob_target() {
         let (conn, dir) = fan_in_fixture(
             &[(1, "src/core/config.rs"), (2, "src/core/utils.rs")],

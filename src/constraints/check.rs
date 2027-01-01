@@ -86,8 +86,14 @@ impl DiffImportEdges {
     /// (or are new and reach it at all) minus changed files that stopped
     /// reaching it. `importers` is the target's live fan-in set. A file that
     /// drops its import but still references the target by some other edge
-    /// hasn't lowered fan-in, so it doesn't count as removed.
-    fn net_importers_added(&self, target: i64, importers: &HashSet<i64>) -> i64 {
+    /// hasn't lowered fan-in, so it doesn't count as removed. `uncounted` files
+    /// are outside the rule's fan-in, so one dropping its import offsets nothing.
+    fn net_importers_added(
+        &self,
+        target: i64,
+        importers: &HashSet<i64>,
+        uncounted: &HashSet<i64>,
+    ) -> i64 {
         let added = importers
             .iter()
             .filter(|&&src| {
@@ -100,7 +106,10 @@ impl DiffImportEdges {
             .base_edges
             .iter()
             .filter(|&&(src, dst)| {
-                dst == target && !self.head_edges.contains(&(src, dst)) && !importers.contains(&src)
+                dst == target
+                    && !self.head_edges.contains(&(src, dst))
+                    && !importers.contains(&src)
+                    && !uncounted.contains(&src)
             })
             .count();
         added as i64 - removed as i64
@@ -835,9 +844,15 @@ fn evaluate_dd(
                 importers: fan_in_map.get(&f.id).unwrap_or(&no_importers),
             })
             .collect();
+        let test_files: HashSet<i64> = all_files
+            .iter()
+            .filter(|f| crate::parser::adapter::any_language_is_test_path(&f.path))
+            .map(|f| f.id)
+            .collect();
         findings.extend(max_fan_in_findings(
             &all_constraints,
             &candidates,
+            &test_files,
             import_delta,
         ));
     }
@@ -857,6 +872,26 @@ fn evaluate_dd(
     })
 }
 
+/// Which of `ids` are test files by path. An id without a `files` row has no
+/// path to classify and stays production, so the rule over-reports rather than
+/// going quiet.
+fn test_file_ids_from_conn(
+    conn: &rusqlite::Connection,
+    ids: &HashSet<i64>,
+) -> Result<HashSet<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
+    let mut test_files = HashSet::new();
+    for &id in ids {
+        let mut rows = stmt.query([id])?;
+        if let Some(row) = rows.next()?
+            && crate::parser::adapter::any_language_is_test_path(&row.get::<_, String>(0)?)
+        {
+            test_files.insert(id);
+        }
+    }
+    Ok(test_files)
+}
+
 /// One file a `max_fan_in` rule may fire on, with its live fan-in set.
 struct FanInCandidate<'a> {
     id: i64,
@@ -872,6 +907,11 @@ struct FanInCandidate<'a> {
 /// set, never the stored `fan_in_files` rollup, which lags an incremental
 /// refresh (sutra/440).
 ///
+/// Importers in `test_files` don't count unless the rule wants test code, by
+/// `include_tests` or by aiming its target at tests (sutra/560). Both engines
+/// pass the whole importer set and the test subset, so the choice stays
+/// per-constraint.
+///
 /// `import_delta` is `None` for an unattributed audit (every violation keeps
 /// the rule's severity). With a delta, a check blocks only on fan-in the change
 /// adds: a hub already over threshold is graph-wide drift, demoted to
@@ -880,12 +920,14 @@ struct FanInCandidate<'a> {
 fn max_fan_in_findings(
     constraints: &[Constraint],
     candidates: &[FanInCandidate],
+    test_files: &HashSet<i64>,
     import_delta: Option<&DiffImportEdges>,
 ) -> Vec<ConstraintFinding> {
     let glob_opts = MatchOptions {
         require_literal_separator: true,
         ..MatchOptions::default()
     };
+    let count_all = HashSet::new();
     let mut findings = Vec::new();
     for c in constraints {
         let ConstraintKind::MaxFanIn { target, threshold } = &c.kind else {
@@ -894,14 +936,24 @@ fn max_fan_in_findings(
         let Ok(pat) = Pattern::new(target) else {
             continue;
         };
+        let wants_tests = c.include_tests
+            || constraints::constraint_targets_tests(
+                c,
+                &crate::parser::adapter::any_language_is_test_path,
+            );
+        let uncounted = if wants_tests { &count_all } else { test_files };
         for f in candidates {
-            let fan_in = f.importers.len();
-            if fan_in <= *threshold as usize || !pat.matches_with(f.path, glob_opts) {
+            if f.importers.len() <= *threshold as usize || !pat.matches_with(f.path, glob_opts) {
+                continue;
+            }
+            let importers: HashSet<i64> = f.importers.difference(uncounted).copied().collect();
+            let fan_in = importers.len();
+            if fan_in <= *threshold as usize {
                 continue;
             }
             let (severity, delta, note) = match import_delta {
                 None => (c.severity, FindingDelta::Unknown, ""),
-                Some(d) if d.net_importers_added(f.id, f.importers) > 0 => {
+                Some(d) if d.net_importers_added(f.id, &importers, uncounted) > 0 => {
                     (c.severity, FindingDelta::Introduced, "")
                 }
                 Some(_) => (
@@ -1199,9 +1251,19 @@ fn evaluate_raw(
                 importers,
             })
             .collect();
+        // The base-side sources matter too: a test file dropping its import is
+        // in no live importer set.
+        let sources: HashSet<i64> = importer_sets
+            .iter()
+            .flatten()
+            .copied()
+            .chain(import_delta.base_edges.iter().map(|&(s, _)| s))
+            .collect();
+        let test_files = test_file_ids_from_conn(conn, &sources)?;
         findings.extend(max_fan_in_findings(
             &all_constraints,
             &candidates,
+            &test_files,
             Some(import_delta),
         ));
     }
